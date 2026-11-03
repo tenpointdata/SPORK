@@ -228,6 +228,8 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
 
     if (indexType == Schema.INDEX_TYPE.LSM_VECTOR && !(this instanceof TypeLSMVectorIndexBuilder))
       return new TypeLSMVectorIndexBuilder(this);
+    if (indexType == Schema.INDEX_TYPE.LSM_IVF_VECTOR && !(this instanceof TypeLSMIVFVectorIndexBuilder))
+      return new TypeLSMIVFVectorIndexBuilder(this);
     if (indexType == Schema.INDEX_TYPE.LSM_SPARSE_VECTOR && !(this instanceof TypeLSMSparseVectorIndexBuilder))
       return new TypeLSMSparseVectorIndexBuilder(this);
     if (indexType == Schema.INDEX_TYPE.FULL_TEXT && !(this instanceof TypeFullTextIndexBuilder))

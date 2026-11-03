@@ -271,6 +271,13 @@ public abstract class IndexBuilder<T extends Index> {
     return new TypeLSMVectorIndexBuilder((TypeIndexBuilder) this);
   }
 
+  public TypeLSMIVFVectorIndexBuilder withIVFVectorType() {
+    if (this instanceof TypeLSMIVFVectorIndexBuilder v)
+      return v;
+
+    return new TypeLSMIVFVectorIndexBuilder((TypeIndexBuilder) this);
+  }
+
   public TypeLSMSparseVectorIndexBuilder withSparseVectorType() {
     if (this instanceof TypeLSMSparseVectorIndexBuilder v)
       return v;

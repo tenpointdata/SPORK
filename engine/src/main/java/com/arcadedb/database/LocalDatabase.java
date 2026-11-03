@@ -83,6 +83,8 @@ import com.arcadedb.index.hash.HashIndexBucket;
 import com.arcadedb.index.lsm.LSMTreeIndexBloomFilter;
 import com.arcadedb.index.lsm.LSMTreeIndexCompacted;
 import com.arcadedb.index.lsm.LSMTreeIndexMutable;
+import com.arcadedb.index.ivfvector.IVFCentroidComponent;
+import com.arcadedb.index.ivfvector.IVFPostingComponent;
 import com.arcadedb.index.sparsevector.SparseSegmentComponent;
 import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.index.vector.LSMVectorIndexGraphFile;
@@ -236,6 +238,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       LSMVectorIndex.FILE_EXT,
       LSMVectorIndexGraphFile.FILE_EXT,
       SparseSegmentComponent.FILE_EXT,
+      IVFCentroidComponent.FILE_EXT,
+      IVFPostingComponent.FILE_EXT,
       TimeSeriesBucket.BUCKET_EXT,
       TimeSeriesTagDictionary.DICT_EXT,
       HashIndexBucket.UNIQUE_INDEX_EXT,
