@@ -1,6 +1,6 @@
 # SPORK handoff
 
-**Last updated:** 2026-11-28 18:53 MST, by me: Restore indexes whose headers WAL replay recovers after the initial schema load; deterministic crash regression passes. Earlier hand-offs are under Deltas and in `ej handoff log`.
+**Last updated:** 2026-11-28 18:53 MST, by me: Restored indexes after WAL replay and integrated the time-series census fix. Earlier hand-offs are under Deltas and in `ej handoff log`.
 
 The single entry point for whoever picks this repository up next (Claude, Codex, Gemini, Antigravity or a human). Read
 this first, then [docs/spork/README.md](docs/spork/README.md) for the design.
@@ -34,7 +34,9 @@ hot data.
 
 ## Current state
 
-On 2026-11-28, WAL recovery was corrected to reload indexes whose headers were absent during the initial schema load; the deterministic full-text crash regression passed. The engine unit lane is being run for this change.
+On 2026-11-28, WAL recovery was corrected to reload indexes whose headers were absent during the initial schema load; the deterministic full-text crash regression passed. The engine unit lane ran 25,508 tests with one failure in the time-series census, fixed on main and pending recheck.
+
+On 2026-11-28, the engine time-series suite passed 1,380 tests after the source census was corrected to ignore hidden run directories.
 
 On 2026-11-28, the headless test-fork guard and `PdqBandsTest` passed together on macOS (3 tests, JDK 26), including
 the c-322ebc recheck. The 2026-11-18 fix for the clean fork exit is already present; the prior investigation matched
@@ -637,7 +639,7 @@ others) and have the repository's `CLAUDE.md` import that file with `@AGENTS.md`
 
 <!-- composite:deltas · newest first; Composite rewrites this block on every merge (ej handoff merge / merge_handoff) -->
 - **2026-11-28 18:53 MST** · me · `ej/20261128-183912-b222a8` `9aed6ef`→`1886891` (1 commit) · `h-77e704` — Restore indexes whose headers WAL replay recovers after the initial schema load; deterministic crash regression passes. **Next:** Engine unit suite is running; inspect /tmp/spork-engine-suite.log for final result. **Decided:** Reload schema only when index definitions were unavailable, then invalidate recovered BM25 counters.
-- **2026-11-28 18:48 MST** · me · `ej/20261128-183955-a97512` at `9aed6ef`, no commits · `h-0740aa` — Fixed time-series ingestion census scanning hidden run-directory copies; added nested-module and hidden-directory regression. **Next:** Time-series suite verification in progress. **Decided:** Prune hidden directories during the production-source census while retaining normal nested module scanning.
+- **2026-11-28 18:48 MST** · me · `ej/20261128-183955-a97512` at `9aed6ef`, no commits · `h-0740aa` — Fixed time-series ingestion census scanning hidden run-directory copies; added nested-module and hidden-directory regression. **Next:** Engine time-series suite passed: 1,380 tests, no failures or errors. **Decided:** Prune hidden directories during the production-source census while retaining normal nested module scanning.
 - **2026-11-28 10:01 MST** · codex-mcp-client · `ej/20261128-100109-00cbc9` at `3c517ed`, no commits · `h-5cd56f` — Linked all ranked triage entries to stable local numbered open-work records; checked 55 unique anchors and 19 links. **Next:** Owner enables GitHub issues and migrates the open work (item 27); checker still requires issue references. Separate Maven flakes remain under item 56. **Decided:** Local anchors provide navigation without inventing GitHub issues or implying Composite can claim local numbers.
 - **2026-11-28 09:55 MST** · codex-mcp-client · `ej/20261128-095227-3b1878` at `ca24267`, no commits · `h-bb4519` — Investigated c-322ebc: prior loginwindow evidence identified macOS Quit of the AWT-registered fork; existing c341a80f9 headless fix and guard remain in place. Reran HeadlessTestForkTest and PdqBandsTest successfully (3 tests) on macOS JDK 26. **Next:** Separate load flakes remain in open work 56; a full suite with the headless fix was not run in this investigation. The sender of the original Quit remains unknown. **Decided:** Retain the existing Surefire and Failsafe headless settings and guard; no additional code change was justified.
 - _Older hand-offs, a line each; `ej handoff log` has them whole:_
