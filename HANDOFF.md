@@ -1,6 +1,6 @@
 # SPORK handoff
 
-**Last updated:** 2026-11-28 10:01 MST, by codex-mcp-client: Linked all ranked triage entries to stable local numbered open-work records; checked 55 unique anchors and 19 links. Earlier hand-offs are under Deltas and in `ej handoff log`.
+**Last updated:** 2026-11-28 18:53 MST, by me: Restore indexes whose headers WAL replay recovers after the initial schema load; deterministic crash regression passes. Earlier hand-offs are under Deltas and in `ej handoff log`.
 
 The single entry point for whoever picks this repository up next (Claude, Codex, Gemini, Antigravity or a human). Read
 this first, then [docs/spork/README.md](docs/spork/README.md) for the design.
@@ -33,6 +33,8 @@ hot data.
 | Deploy target | None yet. Production is a 4-node cluster (126 GB RAM each, no GPU, 4 TB drives); WS1 builds it |
 
 ## Current state
+
+On 2026-11-28, WAL recovery was corrected to reload indexes whose headers were absent during the initial schema load; the deterministic full-text crash regression passed. The engine unit lane is being run for this change.
 
 On 2026-11-28, the headless test-fork guard and `PdqBandsTest` passed together on macOS (3 tests, JDK 26), including
 the c-322ebc recheck. The 2026-11-18 fix for the clean fork exit is already present; the prior investigation matched
@@ -495,18 +497,6 @@ both pushed and green on their targeted lanes, neither merged yet. Design and gu
     hashes made the non-headless fork a Dock app ("ForkedBooter" in loginwindow's log, two forks quit in the same
     second), and AWT answers Quit with `System.exit(0)`. The root pom now runs surefire and failsafe with
     `-Djava.awt.headless=true`, and `HeadlessTestForkTest` fails if that goes.
-<a id="work-57"></a>
-57. **A bucket index created just before a crash can come back with no header page (2026-11-15).**
-    `Issue10051Bm25CounterRepairTest.afterACrashTheFirstSearchRepairsTheCountersTheLogDoesNotCarry` failed once in
-    the unit lane (`totalDocs` 8 where 12 was expected). The test commits `CREATE INDEX ... FULL_TEXT` on a 3-bucket type
-    and 12 inserts, then calls `kill()` and reopens. On the reopen `LocalSchema` logged "Index 'Doc_2_…' is unavailable:
-    its file has no header page" (`LSMTreeIndexMutable` throws `MissingHeaderException` when `getTotalPages() == 0`), so
-    the BM25 repair counted 2 of 3 buckets. The records came back, so the WAL replayed. Either the index's first page is
-    written outside the WAL, or the schema loads index files before the replay restores their pages. It only happens when
-    `kill()` lands before the flush thread has written that page. Do not "fix" the test by waiting for the flush: that
-    hides a possible durability gap. Done means: a deterministic reproduction (hold the flush thread, commit
-    `CREATE INDEX`, kill, reopen) and either a recovery fix or a documented reason the index is legitimately lost.
-
 ### Waiting on the owner (gates)
 
 - 4 TB replacement drives on every node by about 2027-01-15, ideally before the cluster is first formed.
@@ -646,11 +636,13 @@ others) and have the repository's `CLAUDE.md` import that file with `@AGENTS.md`
 ## Deltas
 
 <!-- composite:deltas · newest first; Composite rewrites this block on every merge (ej handoff merge / merge_handoff) -->
+- **2026-11-28 18:53 MST** · me · `ej/20261128-183912-b222a8` `9aed6ef`→`1886891` (1 commit) · `h-77e704` — Restore indexes whose headers WAL replay recovers after the initial schema load; deterministic crash regression passes. **Next:** Engine unit suite is running; inspect /tmp/spork-engine-suite.log for final result. **Decided:** Reload schema only when index definitions were unavailable, then invalidate recovered BM25 counters.
+- **2026-11-28 18:48 MST** · me · `ej/20261128-183955-a97512` at `9aed6ef`, no commits · `h-0740aa` — Fixed time-series ingestion census scanning hidden run-directory copies; added nested-module and hidden-directory regression. **Next:** Time-series suite verification in progress. **Decided:** Prune hidden directories during the production-source census while retaining normal nested module scanning.
 - **2026-11-28 10:01 MST** · codex-mcp-client · `ej/20261128-100109-00cbc9` at `3c517ed`, no commits · `h-5cd56f` — Linked all ranked triage entries to stable local numbered open-work records; checked 55 unique anchors and 19 links. **Next:** Owner enables GitHub issues and migrates the open work (item 27); checker still requires issue references. Separate Maven flakes remain under item 56. **Decided:** Local anchors provide navigation without inventing GitHub issues or implying Composite can claim local numbers.
 - **2026-11-28 09:55 MST** · codex-mcp-client · `ej/20261128-095227-3b1878` at `ca24267`, no commits · `h-bb4519` — Investigated c-322ebc: prior loginwindow evidence identified macOS Quit of the AWT-registered fork; existing c341a80f9 headless fix and guard remain in place. Reran HeadlessTestForkTest and PdqBandsTest successfully (3 tests) on macOS JDK 26. **Next:** Separate load flakes remain in open work 56; a full suite with the headless fix was not run in this investigation. The sender of the original Quit remains unknown. **Decided:** Retain the existing Surefire and Failsafe headless settings and guard; no additional code change was justified.
-- **2026-11-28 09:33 MST** · codex-mcp-client · `ej/20261128-093149-f3bcba` at `947db26`, no commits · `h-d0191c` — Verified card c-d29648 was already diagnosed and fixed by c341a80f9: macOS Quit reached an AWT-registered test fork. HeadlessTestForkTest and PdqBandsTest passed (3 tests) on macOS with JDK 26. **Next:** The other load flakes in open work 56 remain under active investigation; a full suite with the headless fix was not run in this investigation. **Decided:** Retain the existing root Surefire and Failsafe headless flags and guard; no additional code change was justified.
-- **2026-11-28 08:06 MST** · codex-mcp-client · `ej/20261128-080528-6e3858` at `0a1bb64`, no commits · `h-cb01f8` — Verified the current handoff check and documented its remaining issue-tracker limitation. **Next:** Owner enables GitHub issues (open work 27), then migrate the numbered work and triage to real issue references. **Decided:** Preserve the existing ranked triage and work list; do not invent issue numbers to satisfy the checker.
 - _Older hand-offs, a line each; `ej handoff log` has them whole:_
+- **2026-11-28 09:33 MST** · codex-mcp-client · `h-d0191c` — Verified card c-d29648 was already diagnosed and fixed by c341a80f9: macOS Quit reached an AWT-registered test fork. **Next:** The other load flakes in open work 56 remain under active investigation; a full suite with the headless fix was not run in this investigation.
+- **2026-11-28 08:06 MST** · codex-mcp-client · `h-cb01f8` — Verified the current handoff check and documented its remaining issue-tracker limitation. **Next:** Owner enables GitHub issues (open work 27), then migrate the numbered work and triage to real issue references.
 - **2026-11-28 07:53 MST** · codex-mcp-client · `h-65822c` — Consolidated the existing Current state section and shortened the handoff stamp. **Next:** Enable GitHub issues before migrating the recorded open work; DatabaseChecker post-drop retry coverage remains open.
 - **2026-11-28 07:43 MST** · codex-mcp-client · `h-7a8991` — Reviewed DatabaseChecker's post-drop index rebuild retries against the SQL failure; no matching invalid TypeIndex call found. **Next:** Add a deterministic checker test that injects a retryable failure during index creation after drop, including full-text metadata and counters.
 - **2026-11-18 11:09 MST** · claude-code · `h-04ed06` — The goal was to fix a failing test case involving index rebuilding under live ingestion.
