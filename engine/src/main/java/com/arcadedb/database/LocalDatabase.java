@@ -4579,6 +4579,32 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     for (Bucket b : schema.getBuckets())
       ((LocalBucket) b).setCachedRecordCount(-1);
 
+    markBm25CountersForRecovery();
+
+    executeCallbacks(CALLBACK_EVENT.DB_NOT_CLOSED);
+
+    // #8626: A SYNC FORCES ONLY THE FILES WRITTEN SINCE THEIR LAST FSYNC, AND A CLEAN CLOSE IS WHAT LEAVES EVERY FILE
+    // SYNCED FOR THE NEXT OPEN. AFTER A CRASH NOTHING IS KNOWN ABOUT WHICH WRITES OF THE DEAD PROCESS REACHED THE DISK
+    // (A PROCESS CRASH LEAVES THEM IN THE OS PAGE CACHE, WHERE A LATER POWER LOSS STILL DROPS THEM), SO EVERY FILE IS
+    // TREATED AS UNSYNCED UNTIL THE FIRST SUCCESSFUL SYNC
+    fileManager.markAllFilesUnsynced();
+
+    final Consumer<LocalDatabase> beforeReplayHook = TEST_BEFORE_RECOVERY_REPLAY_HOOK;
+    if (beforeReplayHook != null)
+      beforeReplayHook.accept(this);
+
+    transactionManager.checkIntegrity();
+    // The first schema load must precede replay to resolve file IDs, but it cannot instantiate an index whose header
+    // is still in the WAL. Reload after replay so those indexes are registered before the database starts serving reads.
+    if (schema.hasUnavailableIndexes()) {
+      schema.load(mode, true, true);
+      markBm25CountersForRecovery();
+    }
+
+
+  }
+
+  private void markBm25CountersForRecovery() {
     // THE SAME FOR THE BM25 CORPUS COUNTERS (ISSUE #10133): THE SCHEMA HOLDS THE PAIR OF ITS LAST SAVE, THE REPLAY RESTORES
     // EVERYTHING COMMITTED AFTER IT. THE DRIFT CHECK ONLY COMPARES DOCUMENT COUNTS, SO A WORKLOAD THAT LEFT THE COUNT WHERE IT WAS
     // (A DOCUMENT REPLACED BY A LONGER ONE) WOULD KEEP THE OLD LENGTH FOREVER: THE FIRST SEARCH RESCANS UNCONDITIONALLY INSTEAD
@@ -4595,19 +4621,6 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           "The BM25 corpus counters of %d full-text index(es) of database '%s' will be recomputed by a full scan at their first search",
           null, bm25Indexes, name);
 
-    executeCallbacks(CALLBACK_EVENT.DB_NOT_CLOSED);
-
-    // #8626: A SYNC FORCES ONLY THE FILES WRITTEN SINCE THEIR LAST FSYNC, AND A CLEAN CLOSE IS WHAT LEAVES EVERY FILE
-    // SYNCED FOR THE NEXT OPEN. AFTER A CRASH NOTHING IS KNOWN ABOUT WHICH WRITES OF THE DEAD PROCESS REACHED THE DISK
-    // (A PROCESS CRASH LEAVES THEM IN THE OS PAGE CACHE, WHERE A LATER POWER LOSS STILL DROPS THEM), SO EVERY FILE IS
-    // TREATED AS UNSYNCED UNTIL THE FIRST SUCCESSFUL SYNC
-    fileManager.markAllFilesUnsynced();
-
-    final Consumer<LocalDatabase> beforeReplayHook = TEST_BEFORE_RECOVERY_REPLAY_HOOK;
-    if (beforeReplayHook != null)
-      beforeReplayHook.accept(this);
-
-    transactionManager.checkIntegrity();
   }
 
   /**

@@ -1545,6 +1545,11 @@ public class LocalSchema implements Schema {
     }
   }
 
+  /** Whether a schema load deferred indexes whose headers were missing. */
+  public boolean hasUnavailableIndexes() {
+    return !unavailableIndexDefinitions.isEmpty();
+  }
+
   /**
    * The definitions, keyed by file name, of the bucket indexes of {@code typeName} that the last load found bound to a file
    * with no header page (issue #10046): not served, but kept in the schema file until they can be again.
