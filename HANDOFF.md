@@ -34,7 +34,7 @@ hot data.
 
 ## Current state
 
-On 2026-11-28, WAL recovery was corrected to reload indexes whose headers were absent during the initial schema load; the deterministic full-text crash regression passed. The engine unit lane ran 25,508 tests with one failure in the time-series census; after merging its fix, that test and the recovery regressions passed (16 tests). A second engine/server run was interrupted by the Composite activity wrapper after a cluster of transient directory-read errors; see open work 58.
+On 2026-11-28, WAL recovery was corrected to reload indexes whose headers were absent during the initial schema load; the deterministic full-text crash regression passed. After merging the time-series census fix, the engine, network, integration and server unit lanes completed successfully: respectively 25,509, 658, 844 and 3,071 tests, with no failures or errors (32 skipped in total). The earlier interrupted run's directory-read errors did not recur, but their cause remains unconfirmed; see open work 58.
 
 On 2026-11-28, the engine time-series suite passed 1,380 tests after the source census was corrected to ignore hidden run directories.
 
@@ -500,12 +500,13 @@ both pushed and green on their targeted lanes, neither merged yet. Design and gu
     second), and AWT answers Quit with `System.exit(0)`. The root pom now runs surefire and failsafe with
     `-Djava.awt.headless=true`, and `HeadlessTestForkTest` fails if that goes.
 <a id="work-58"></a>
-58. **Finish merged engine and server verification and investigate directory-read failures (2026-11-28).** The post-merge
+58. **Investigate directory-read failures (2026-11-28).** The post-merge
     `mvn -o -B -pl server -am test -DexcludedGroups=slow,benchmark,vector` run logged a cluster of openCypher test
     errors on `FileManager` directory `canRead()` around 20:03, then the `ej activity run` wrapper terminated with
     `sqlite3.OperationalError: database is locked` before the engine finished or server started. Three affected classes
     passed on recheck (180 tests); the cause of the directory errors is unconfirmed. Logs are `/tmp/spork-merged-suite.log`
-    and `/tmp/spork-permission-recheck.log`. Done when the cause is established and the merged engine and server lanes pass.
+    and `/tmp/spork-permission-recheck.log`. A subsequent direct Maven run passed engine and server (log
+    `/tmp/spork-c3899e5-suite.log`), without reproducing the errors. Done when their cause is established.
 
 ### Waiting on the owner (gates)
 
