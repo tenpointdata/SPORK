@@ -95,6 +95,11 @@ Train 1 modules, on `main`:
 
 ## Current state
 
+As of 2026-11-28: the reported live-ingest IVF rebuild failure was fixed by `94d920cec` and has a deterministic
+post-drop retry regression. The handoff checker recognizes this Current state section, but still flags Triage and
+64 open-work lines because it expects GitHub issue references. The repository API confirms issues are disabled;
+the ranked local items below remain the tracking record until the owner enables them (item 27).
+
 As of 2026-11-28: the DatabaseChecker index-rebuild retry was reviewed against the SQL post-drop retry fix. It does not call the invalidated TypeIndex operation that caused that failure; its post-drop path reads bucket index metadata and file IDs. A deterministic checker post-drop failure/retry test remains open below.
 
 As of 2026-11-15: `main` holds the consolidated SPORK work (see Done above) plus the 2026-11-11 stress-report fixes.
