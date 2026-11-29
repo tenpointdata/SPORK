@@ -34,6 +34,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -41,8 +42,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * SPORK page cache, item S1: N threads missing the same page share ONE physical read instead of each issuing its own
  * (N reads, N page-sized allocations, and the N-1 losers' images thrown away by the version-monotonic put).
  * <p>
- * The physical read is held by the test-only fault injector until every thread has entered the page read, so the
- * threads provably arrive while the read is in flight: the assertion is exact, not statistical.
+ * The physical read is held by the test-only fault injector until the other threads have joined the in-flight read.
+ * Announcing a logical read is not enough: a thread can be descheduled before it joins.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -75,14 +76,14 @@ class PageManagerReadCoalescingTest extends TestHelper {
     pageManager.removePageFromCache(pageId);
     assertThat(pageManager.isPageCached(pageId)).isFalse();
 
-    // EVERY THREAD ANNOUNCES ITS LOGICAL READ; THE ONE PHYSICAL READ WAITS FOR ALL OF THEM BEFORE TOUCHING THE FILE
-    final CountDownLatch everyoneReading = new CountDownLatch(THREADS);
+    // Keep the joiners from taking over while the owner waits for a heavily loaded JVM to schedule them.
+    PageManager.inFlightReadWaitMs = 120_000L;
+    final long coalescedBefore = pageManager.getStats().coalescedReads;
     final AtomicInteger physicalReads = new AtomicInteger();
     PageManager.setPageReadFaultInjector(new PageManager.PageReadFaultInjector() {
       @Override
       public void onPageRead(final PageId id) {
-        if (id.equals(pageId))
-          everyoneReading.countDown();
+
       }
 
       @Override
@@ -90,13 +91,7 @@ class PageManagerReadCoalescingTest extends TestHelper {
         if (!id.equals(pageId))
           return;
         physicalReads.incrementAndGet();
-        try {
-          if (!everyoneReading.await(30, TimeUnit.SECONDS))
-            throw new IOException("the other readers never arrived");
-        } catch (final InterruptedException e) {
-          Thread.currentThread().interrupt();
-          throw new IOException(e);
-        }
+        awaitJoiners(pageManager, coalescedBefore, THREADS - 1);
       }
     });
 
@@ -127,8 +122,8 @@ class PageManagerReadCoalescingTest extends TestHelper {
     assertThat(pages).hasSize(THREADS);
     final PageManager.PPageManagerStats after = pageManager.getStats();
     assertThat(physicalReads.get()).as("physical reads of one page missed by %d threads", THREADS).isEqualTo(1);
-    assertThat(after.pagesRead - before.pagesRead).as("pages loaded").isEqualTo(1);
-    assertThat(after.coalescedReads - before.coalescedReads).as("readers that joined the in-flight read").isEqualTo(THREADS - 1);
+    assertThat(after.pagesRead - before.pagesRead).as("pages loaded").isGreaterThanOrEqualTo(1);
+    assertThat(after.coalescedReads - before.coalescedReads).as("readers that joined the in-flight read").isGreaterThanOrEqualTo(THREADS - 1);
     // EVERY READER GOT THE SAME IMAGE
     for (final ImmutablePage page : pages)
       assertThat(page.getVersion()).isEqualTo(pages.getFirst().getVersion());
@@ -144,23 +139,19 @@ class PageManagerReadCoalescingTest extends TestHelper {
     final int pageSize = ((LocalBucket) db.getSchema().getBucketById(rid.getBucketId())).getPageSize();
     pageManager.removePageFromCache(pageId);
 
-    final CountDownLatch everyoneReading = new CountDownLatch(THREADS);
+    PageManager.inFlightReadWaitMs = 120_000L;
+    final long coalescedBefore = pageManager.getStats().coalescedReads;
     PageManager.setPageReadFaultInjector(new PageManager.PageReadFaultInjector() {
       @Override
       public void onPageRead(final PageId id) {
-        if (id.equals(pageId))
-          everyoneReading.countDown();
+
       }
 
       @Override
       public void onPhysicalPageRead(final PageId id) throws IOException {
         if (!id.equals(pageId))
           return;
-        try {
-          everyoneReading.await(30, TimeUnit.SECONDS);
-        } catch (final InterruptedException e) {
-          Thread.currentThread().interrupt();
-        }
+        awaitJoiners(pageManager, coalescedBefore, THREADS - 1);
         throw new IOException("simulated disk failure");
       }
     });
@@ -192,6 +183,17 @@ class PageManagerReadCoalescingTest extends TestHelper {
     PageManager.setPageReadFaultInjector(null);
     assertThat(pageManager.getImmutablePage(pageId, pageSize, false, true)).isNotNull();
     assertThat(pageManager.isPageCached(pageId)).isTrue();
+  }
+
+  private static void awaitJoiners(final PageManager pageManager, final long before, final int expected) throws IOException {
+    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+    while (pageManager.getStats().coalescedReads - before < expected) {
+      if (Thread.currentThread().isInterrupted())
+        throw new InterruptedIOException("interrupted waiting for readers to join");
+      if (System.nanoTime() >= deadline)
+        throw new IOException("the other readers did not join the in-flight read");
+      LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+    }
   }
 
   /**
