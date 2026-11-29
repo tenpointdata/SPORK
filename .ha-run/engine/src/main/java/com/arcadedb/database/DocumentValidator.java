@@ -1,0 +1,1380 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.database;
+
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.ValidationException;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.parser.Identifier;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Property;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
+import com.arcadedb.serializer.BinarySerializer;
+import com.arcadedb.utility.RegexOverAlphabet;
+import com.arcadedb.utility.TimeBoundRegex;
+
+import java.lang.reflect.Array;
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Date;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Level;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
+
+/**
+ * Validates documents against constraints defined in the schema.
+ *
+ * @author Luca Garulli (l.garulli@arcadedata.com)
+ */
+public class DocumentValidator {
+  // the budget of the search for a text form a pattern on a number or a temporal can match, paid once per declaration. The
+  // probes are what normally ends it (every BYTE is about 12,000 of them, a few milliseconds); the time only stops a
+  // pattern that backtracks catastrophically on a probe
+  private static final int  REGEXP_SEARCH_MAX_LENGTH = 64;
+  private static final int  REGEXP_SEARCH_MAX_PROBES = 65_536;
+  private static final long REGEXP_SEARCH_TIMEOUT_MS = 1_000;
+
+  // Threads with a link-target deferral open (issue #10483), so the write path pays one volatile read for it unless a restore is running
+  private static final AtomicInteger      LINK_TARGET_DEFERRING_THREADS = new AtomicInteger();
+  // No initial value: a thread that never opens a scope allocates nothing, whatever the others do
+  private static final ThreadLocal<int[]> LINK_TARGET_DEFERRAL_DEPTH    = new ThreadLocal<>();
+
+  /**
+   * The scope returned by {@link #deferLinkTargetTypeChecks()}. Closing it ends the scope once: a second close is ignored, so it can
+   * neither end an enclosing scope nor lift the deferral of another one, and a try-with-resources on it needs no catch. It has to be
+   * closed on the thread that opened it, or {@link IllegalStateException} tells the caller it was not.
+   */
+  public interface LinkTargetTypeDeferral extends AutoCloseable {
+    @Override
+    void close();
+  }
+
+  private static final class LinkTargetTypeScope implements LinkTargetTypeDeferral {
+    private final Thread  owner = Thread.currentThread();
+    // Plain: only the owner thread reads and writes it, close() refuses any other thread before touching it
+    private       boolean closed;
+
+    @Override
+    public void close() {
+      if (closed)
+        return;
+      if (Thread.currentThread() != owner)
+        throw new IllegalStateException("A link target type deferral has to be closed on the thread that opened it ('" + owner.getName()
+            + "'), not on '" + Thread.currentThread().getName() + "'");
+      closed = true;
+      endLinkTargetTypeDeferral();
+    }
+  }
+
+  /**
+   * Suspends, on the calling thread until the returned scope is closed, the check that the record a {@code LINK OF T}, {@code LIST OF T}
+   * or {@code MAP OF T} points at is a {@code T}. For a restore that writes the records in the order of a file and so meets a link
+   * BEFORE the record it names: the link still holds the identity it had in the source database, which names - if anything - a record
+   * of another type in this one, and refusing the write for that would refuse every restore of such a schema (issue #10483). The caller
+   * owes the check back: it writes the record again once the link is resolved, and that write validates the whole record, this check
+   * included. Nothing else is relaxed - MANDATORY, NOTNULL, MIN, MAX, REGEXP and the rest are checked as always. Scopes nest.
+   * <p>
+   * The scope belongs to the thread that opened it: close it on that thread, in the same try-with-resources. It relaxes the check for
+   * every record that thread writes while it is open, a listener's or a trigger's included, so keep it as narrow as the one write that
+   * needs it. Closing it from another thread throws and leaves it open on the owner, whose writes stay relaxed until it closes it.
+   */
+  public static LinkTargetTypeDeferral deferLinkTargetTypeChecks() {
+    int[] depth = LINK_TARGET_DEFERRAL_DEPTH.get();
+    if (depth == null) {
+      depth = new int[1];
+      LINK_TARGET_DEFERRAL_DEPTH.set(depth);
+    }
+    if (depth[0]++ == 0)
+      LINK_TARGET_DEFERRING_THREADS.incrementAndGet();
+    return new LinkTargetTypeScope();
+  }
+
+  private static void endLinkTargetTypeDeferral() {
+    final int[] depth = LINK_TARGET_DEFERRAL_DEPTH.get();
+    if (depth != null && depth[0] > 0 && --depth[0] == 0) {
+      LINK_TARGET_DEFERRING_THREADS.decrementAndGet();
+      LINK_TARGET_DEFERRAL_DEPTH.remove();
+    }
+  }
+
+  private static boolean linkTargetTypeCheckDeferred() {
+    if (LINK_TARGET_DEFERRING_THREADS.get() == 0)
+      return false;
+    final int[] depth = LINK_TARGET_DEFERRAL_DEPTH.get();
+    return depth != null && depth[0] > 0;
+  }
+
+  public static void validate(final MutableDocument document) throws ValidationException {
+    document.checkForLazyLoadingProperties();
+    // One shared deadline for every REGEXP-constrained property on this document (issue #5886 follow-up): each
+    // property getting its own full regexTimeout budget would let a document with N such properties, each
+    // crafted to backtrack catastrophically, cost up to N * regexTimeout instead of one bounded validation -
+    // the same N-times-timeout shape closed everywhere else in this issue, reopened here at the property level.
+    // Computed lazily on the first REGEXP-constrained property encountered, not unconditionally: most document
+    // types have none, and this runs on every insert/update, so paying System.nanoTime() + the overflow-safe
+    // arithmetic in newDeadline() for types that never use REGEXP at all would be pure waste on that hot path.
+    long regexDeadline = 0;
+    boolean regexDeadlineComputed = false;
+    boolean deferred = false;
+    for (Property entry : document.getType().getPolymorphicProperties()) {
+      if (!regexDeadlineComputed && entry.getRegexp() != null) {
+        regexDeadline = TimeBoundRegex.newDeadline(GlobalConfiguration.COMMAND_REGEX_TIMEOUT.getValueAsLong(document.getDatabase()));
+        regexDeadlineComputed = true;
+      }
+      deferred |= validateFieldInternal(document, entry, regexDeadline);
+    }
+
+    // The document satisfies every existence constraint it has: if it was provisional - created moments ago by this
+    // same statement, missing a property a later clause was going to supply (issue #7945) - this is the write that
+    // completed it, and the end-of-statement check has nothing left to do for it. Skipped entirely unless some
+    // statement somewhere in this JVM is holding a provisional record right now, so the ordinary write path pays
+    // one volatile read.
+    if (!deferred && DeferredExistenceChecks.anyScopeArmed() && document.getIdentity() != null)
+      DeferredExistenceChecks.completed(document);
+  }
+
+  /**
+   * Validates a single field in isolation, outside the context of a whole-document {@link #validate}. Computes
+   * its own {@code regexTimeout} deadline; callers validating multiple fields of the same document should use
+   * {@link #validateField(MutableDocument, Property, long)} with one shared deadline instead, the way
+   * {@link #validate} does, so a document with several REGEXP-constrained properties is bounded once rather
+   * than once per property.
+   */
+  public static void validateField(final MutableDocument document, final Property p) throws ValidationException {
+    validateField(document, p, TimeBoundRegex.newDeadline(GlobalConfiguration.COMMAND_REGEX_TIMEOUT.getValueAsLong(document.getDatabase())));
+  }
+
+  /**
+   * Validates one field, discarding whether the check was deferred - see {@link DeferredExistenceChecks}. That is
+   * correct for a caller validating a whole document field by field, which is what {@link #validate} does and the
+   * reason this overload exists. A caller validating a single field in isolation, in the middle of an openCypher
+   * write statement, would register the record as provisional without anything ever reporting it complete again,
+   * leaving it to be taken back at the end of the statement; no caller does that today.
+   */
+  public static void validateField(final MutableDocument document, final Property p, final long regexDeadline) throws ValidationException {
+    validateFieldInternal(document, p, regexDeadline);
+  }
+
+  /**
+   * The kinds of existence constraint a property can carry, i.e. the ones that are about the property being there
+   * at all rather than about the value it holds.
+   */
+  public enum ExistenceConstraint {
+    MANDATORY, NOT_NULL
+  }
+
+  /**
+   * The existence constraint the document fails to satisfy on this property, or null when it satisfies both.
+   * <p>
+   * The single definition of that rule. It has three callers who must agree on it exactly: the write path below,
+   * which refuses (or defers) the write; {@link DeferredExistenceChecks}, which asks the same question again of the
+   * same record once the statement that deferred it has finished; and {@code DatabaseChecker}, which asks it of
+   * every record already in the database (issue #7952). Written three times, a later constraint kind added to one
+   * would be silently invisible to the others - which is the drift this method exists to make impossible. Only the
+   * rule is shared; the write path phrases its own error, because it is raised at a different moment and says a
+   * different thing about the record - the two that describe a record already written share
+   * {@link #describeUnmetExistenceConstraint}.
+   * <p>
+   * Takes a {@link Document} rather than a {@link MutableDocument} because the end-of-statement caller re-reads the
+   * record and holds the immutable form; nothing in the rule needs more than {@code has()} and {@code get()}.
+   */
+  public static ExistenceConstraint unmetExistenceConstraint(final Document document, final Property p) {
+    return unmetExistenceConstraint(document, p.getName(), p.isMandatory(), p.isNotNull());
+  }
+
+  /**
+   * The same rule for constraint flags the property does not carry yet: lets a caller that is about to add MANDATORY or
+   * NOTNULL ask whether a stored record would violate it (#8943) without changing the schema first.
+   */
+  public static ExistenceConstraint unmetExistenceConstraint(final Document document, final String name, final boolean mandatory,
+      final boolean notNull) {
+    if (mandatory && !document.has(name))
+      return ExistenceConstraint.MANDATORY;
+    if (notNull && document.has(name) && document.get(name) == null)
+      return ExistenceConstraint.NOT_NULL;
+    return null;
+  }
+
+  /**
+   * The value constraints a stored record is checked against when a constraint is about to be declared over existing
+   * records (#9112). Only the constraints being added are set, so an {@code ALTER PROPERTY ... MAX} asks nothing about
+   * the others.
+   *
+   * @param checkType whether the stored value has to be readable as the property's declared type
+   * @param min       lower bound, or null
+   * @param max       upper bound, or null
+   * @param regexp    pattern the value has to match, or null
+   */
+  public record StoredValueConstraints(boolean checkType, String min, String max, String regexp, Pattern pattern,
+                                       long regexTimeoutMs) {
+    /**
+     * Compiles the pattern once, so the scan over a whole type does not compile it per record, and refuses an invalid one
+     * up front rather than only when the first record is read.
+     */
+    public static StoredValueConstraints of(final Database database, final boolean checkType, final String min,
+        final String max, final String regexp) {
+      final Pattern pattern;
+      try {
+        pattern = regexp != null ? Pattern.compile(regexp) : null;
+      } catch (final PatternSyntaxException e) {
+        throw new CommandExecutionException("Invalid regular expression '" + regexp + "': " + e.getMessage(), e);
+      }
+      // read once per scan, not per record
+      return new StoredValueConstraints(checkType, min, max, regexp, pattern,
+          regexp != null ? GlobalConfiguration.COMMAND_REGEX_TIMEOUT.getValueAsLong(database) : 0L);
+    }
+
+    public static StoredValueConstraints of(final Database database, final Property p) {
+      return of(database, true, p.getMin(), p.getMax(), p.getRegexp());
+    }
+
+    /**
+     * @return false when no stored value can violate these constraints on a property of this type, so a scan would read
+     * every record for nothing
+     */
+    public boolean canBeViolatedOn(final Property p) {
+      final Type type = p.getType();
+      return checkType && (isScalarType(type) || type == Type.STRING || (type == Type.LIST || type == Type.MAP) && p.getOfType() != null)
+          || min != null || max != null || regexp != null;
+    }
+  }
+
+  /**
+   * Checks the value a record ALREADY HOLDS for a property against constraints that are about to be declared, and throws
+   * a {@link ValidationException} naming the property and the value when it does not satisfy them (#9112). The value is
+   * first read the way the write path would read it, so the string {@code '12'} stored before an INTEGER declaration is
+   * a legal INTEGER, while {@code 'abc'} or {@code true} is not.
+   * <p>
+   * Existence (MANDATORY / NOTNULL) is not part of this: it has its own rule, {@link #unmetExistenceConstraint}.
+   * Structural checks of collections and embedded documents are not part of it either - the write path converts those
+   * rather than refusing them, so a stored shape that predates the declaration is not necessarily wrong.
+   */
+  public static void validateStoredValue(final Document document, final Property p, final StoredValueConstraints constraints) {
+    final Object stored = document.get(p.getName());
+    if (stored == null)
+      return;
+
+    final Type type = p.getType();
+    // Every value has a string form, so converting cannot be what accepts it: an index on the property compares its keys as
+    // text, while a scan compares the stored number, date or boolean natively, and the two disagree on ranges and order
+    // (issue #10204)
+    if (type == Type.STRING && constraints.checkType() && !(stored instanceof String)) {
+      final String text = String.valueOf(stored);
+      final String property = Identifier.quote(p.getName());
+      throwValidationException(document.getType(), p, "is declared as STRING but a stored value is a " + stored.getClass()
+          .getSimpleName() + ", not a string: " + (text.length() > 100 ? text.substring(0, 100) + "..." : text)
+          + " (convert the stored values first, e.g. with UPDATE " + Identifier.quote(document.getTypeName()) + " SET "
+          + property + " = " + property + ".asString())");
+    }
+
+    Object value = stored;
+    if (isScalarType(type)) {
+      final Database database = document.getDatabase();
+      final Class<?> target = type.getJavaImplementation(database);
+      Object converted;
+      try {
+        converted = Type.convert(database, stored, target, p);
+      } catch (final RuntimeException e) {
+        converted = null;
+      }
+      final boolean readable = converted != null && (target.isInstance(converted) || type.isDateOrDateTime() && Type.isDateValue(
+          converted));
+      if (!readable) {
+        if (constraints.checkType())
+          throwValidationException(document.getType(), p,
+              "is declared as " + type + " but a stored value cannot be read as such: " + stored);
+        return;
+      }
+      if (converted instanceof Number narrowed && stored instanceof Number original && isIntegralType(type)
+          && !sameIntegralValue(original, narrowed)) {
+        // a LONG over an INTEGER declaration, or 3.7 over a SHORT, would be silently truncated: not the same value
+        if (constraints.checkType())
+          throwValidationException(document.getType(), p,
+              "is declared as " + type + " but a stored value does not fit it without loss: " + stored);
+        return;
+      }
+      value = converted;
+    }
+
+    if (constraints.checkType() && (type == Type.LIST || type == Type.MAP) && p.getOfType() != null) {
+      // the elements are read the way the write path reads them (a LIST OF LONG holds the Integer 5 as a Long), then held
+      // to the declared element type
+      final Database database = document.getDatabase();
+      Object coerced;
+      try {
+        coerced = Type.convert(database, stored, type.getJavaImplementation(database), p);
+      } catch (final RuntimeException e) {
+        coerced = null;
+      }
+      if (coerced == null)
+        throwValidationException(document.getType(), p, "is declared as " + type + " but a stored value cannot be read as such: "
+            + stored);
+      validateEmbeddedValues(document, p, type, coerced);
+      value = coerced;
+    }
+
+    if (constraints.pattern() != null && !TimeBoundRegex.matchesUntil(constraints.pattern(),
+        regexpTextOrRefuse(document, p, value), TimeBoundRegex.newDeadline(constraints.regexTimeoutMs())))
+      throwValidationException(document.getType(), p,
+          "does not match the regular expression '" + constraints.regexp() + "'. Field value is: " + stored);
+
+    if (constraints.min() != null)
+      validateMinValue(document, p, value, constraints.min());
+
+    if (constraints.max() != null)
+      validateMaxValue(document, p, value, constraints.max());
+  }
+
+  /** NaN and the infinities have no integral value at all, so they never survive a narrowing */
+  private static boolean sameIntegralValue(final Number original, final Number narrowed) {
+    if ((original instanceof Byte || original instanceof Short || original instanceof Integer || original instanceof Long)
+        && (narrowed instanceof Byte || narrowed instanceof Short || narrowed instanceof Integer || narrowed instanceof Long))
+      // the common case, and an allocation-free one
+      return original.longValue() == narrowed.longValue();
+
+    final double asDouble = original.doubleValue();
+    if (Double.isNaN(asDouble) || Double.isInfinite(asDouble))
+      return false;
+    return new BigDecimal(original.toString()).compareTo(new BigDecimal(narrowed.toString())) == 0;
+  }
+
+  private static boolean isIntegralType(final Type type) {
+    return type == Type.BYTE || type == Type.SHORT || type == Type.INTEGER || type == Type.LONG;
+  }
+
+  /**
+   * Refuses a MIN or MAX bound that cannot be read as the property's type, up front, so it is refused over an empty type
+   * too instead of failing every later write.
+   */
+  public static void requireReadableBound(final Database database, final DocumentType owner, final Property p, final String bound, final String side) {
+    final String reason = unreadableBound(database, p.getType(), bound);
+    if (reason != null)
+      throw new CommandExecutionException("The " + side + " '" + bound + "' of property '" + owner.getName() + "." + p.getName()
+          + "' " + reason);
+  }
+
+  /**
+   * Throws when {@code regexp} cannot serve as the REGEXP of {@code p}, see {@link #unusableRegexp}: the REGEXP twin of
+   * {@link #requireReadableBound}, for the paths that check a declaration before applying it.
+   */
+  public static void requireUsableRegexp(final DocumentType owner, final Property p, final String regexp) {
+    requireUsableRegexp(null, owner, p, regexp);
+  }
+
+  /**
+   * Throws when {@code regexp} cannot serve as the REGEXP of {@code p} in {@code database}, see {@link #unusableRegexp}.
+   */
+  public static void requireUsableRegexp(final Database database, final DocumentType owner, final Property p,
+      final String regexp) {
+    final String reason = unusableRegexp(database, p.getType(), regexp);
+    if (reason != null)
+      throw new CommandExecutionException("The REGEXP '" + regexp + "' of property '" + owner.getName() + "." + p.getName()
+          + "' " + reason);
+  }
+
+  /**
+   * Why {@code regexp} cannot serve as the REGEXP of a property of {@code type} with the default DATE and DATETIME
+   * implementations, or null when it can: {@link #unusableRegexp(Database, Type, String)} without a database.
+   */
+  public static String unusableRegexp(final Type type, final String regexp) {
+    return unusableRegexp(null, type, regexp);
+  }
+
+  /**
+   * Why {@code regexp} cannot serve as the REGEXP of a property of {@code type}, or null when it can, see
+   * {@link #regexpUsability}.
+   */
+  public static String unusableRegexp(final Database database, final Type type, final String regexp) {
+    return regexpUsability(database, type, regexp).refusal();
+  }
+
+  /**
+   * What is known about {@code regexp} as the REGEXP of a property of {@code type}.
+   *
+   * @param refusal why the pattern cannot serve, or null when it can
+   * @param doubt   when the pattern is not refused, why it may still refuse every value: no value of the type was shown to
+   *                match it within the search budget. Null when one was, or when the type has no fixed set of characters
+   */
+  public record RegexpUsability(String refusal, String doubt) {
+    private static final RegexpUsability USABLE = new RegexpUsability(null, null);
+  }
+
+  /**
+   * Whether {@code regexp} can serve as the REGEXP of a property of {@code type} (issues #9808, #9853, #9990). A pattern is
+   * matched against the text form of the value ({@link #regexpText}), which only a scalar and a LINK have: on a BINARY, a
+   * LIST, a MAP, an EMBEDDED document or an ARRAY_OF_* it would be a class name, a hash or a bracketed dump no pattern was
+   * written for. On a BOOLEAN the text forms are {@code true} and {@code false}, so a pattern matching neither refuses every
+   * value. A LINK is written as the RID of the record it points to ({@code #12:0}).
+   * <p>
+   * A number, a temporal or a RID has a great many text forms, but all of them are written with a small, fixed set of
+   * characters and have a known shape ({@link TextForm}): a pattern no string over those characters, of that shape, matches
+   * cannot match any value either, and is refused. A pattern some such string matches stays legal ({@code '[0-9]{5}'} on a
+   * LONG), even when no actual value happens to be written that way: the form over-approximates the texts, it does not
+   * enumerate them. The answer is decided whatever the width of the type for every regular pattern; only a pattern using a
+   * back reference or a look-around can be left undecided, and is then not refused but carries a {@code doubt}. Kept next to
+   * {@link #unreadableBound}, its MIN/MAX twin.
+   *
+   * @param database the database the property belongs to, which decides how a DATE or DATETIME value is held (and so
+   *                 written as text); null for the default implementations
+   */
+  public static RegexpUsability regexpUsability(final Database database, final Type type, final String regexp) {
+    return regexpUsability(database, type, regexp, true);
+  }
+
+  /**
+   * @param searchTextForm false to skip the check against the text forms of a number, a temporal or a RID, the one part of
+   *                       the check that costs more than a few comparisons: a schema loaded from disk only warns anyway, and
+   *                       is loaded on every open and every replicated schema change
+   */
+  public static RegexpUsability regexpUsability(final Database database, final Type type, final String regexp,
+      final boolean searchTextForm) {
+    return regexpUsability(type, heldClass(database, type), regexp, searchTextForm);
+  }
+
+  /**
+   * The same check for a value held as {@code held}, which is how a change of the DATE or DATETIME implementation asks about
+   * the class it is about to put in force (issue #9976) before the database holds anything as it.
+   */
+  public static RegexpUsability regexpUsability(final Type type, final Class<?> held, final String regexp,
+      final boolean searchTextForm) {
+    return regexpUsability(type, held, regexp, searchTextForm, TimeBoundRegex.newDeadline(REGEXP_SEARCH_TIMEOUT_MS));
+  }
+
+  /**
+   * @param deadlineNanos when the search over the text forms gives up, leaving the pattern undecided: an absolute
+   *                      {@link System#nanoTime()} deadline, see {@link TimeBoundRegex#newDeadline}
+   */
+  private static RegexpUsability regexpUsability(final Type type, final Class<?> held, final String regexp,
+      final boolean searchTextForm, final long deadlineNanos) {
+    if (regexp == null)
+      return RegexpUsability.USABLE;
+    final String noTextForm = noTextForm(type);
+    if (noTextForm != null)
+      return new RegexpUsability(noTextForm, null);
+    if (type == Type.STRING)
+      return RegexpUsability.USABLE;
+
+    final Pattern pattern;
+    try {
+      pattern = Pattern.compile(regexp);
+    } catch (final PatternSyntaxException e) {
+      return new RegexpUsability("is not a valid regular expression: " + e.getDescription(), null);
+    }
+
+    if (type == Type.BOOLEAN) {
+      if (!pattern.matcher("true").matches() && !pattern.matcher("false").matches())
+        return new RegexpUsability("matches neither 'true' nor 'false', so it would refuse every value of a BOOLEAN", null);
+      return RegexpUsability.USABLE;
+    }
+
+    if (!searchTextForm)
+      return RegexpUsability.USABLE;
+
+    final TextForm form = TextForm.of(held);
+    if (form == null)
+      return RegexpUsability.USABLE;
+
+    // how a DATE or DATETIME is written depends on the class the database holds it as, so the message names it
+    final String typeName = type.isDateOrDateTime() ? type + " (held as " + held.getSimpleName() + ")" : type.toString();
+    return switch (form.admits(pattern, REGEXP_SEARCH_MAX_LENGTH, REGEXP_SEARCH_MAX_PROBES, deadlineNanos)) {
+      case SATISFIABLE -> RegexpUsability.USABLE;
+      case UNSATISFIABLE -> new RegexpUsability(
+          "matches no text a value of " + typeName + " can be written as (one of the shape '" + form.shape().pattern()
+              + "'), so it would refuse every value", null);
+      case UNDECIDED -> new RegexpUsability(null,
+          "was not shown to match any text a value of " + typeName + " can be written as (one of the shape '"
+              + form.shape().pattern() + "')");
+    };
+  }
+
+  /**
+   * {@link #regexpText}, refusing the write of a value that has no text: a pattern on such a type is refused at declaration
+   * time, and a schema written before that rule only loads with a warning, so the write says the same thing the declaration
+   * would have said instead of matching the pattern against whatever {@code toString()} the value happens to have.
+   */
+  private static String regexpTextOrRefuse(final Document document, final Property p, final Object value) {
+    final String text = regexpText(p.getType(), value);
+    if (text == null)
+      throwValidationException(document.getType(), p,
+          "has the REGEXP '" + p.getRegexp() + "', which " + noTextForm(p.getType()) + ". Remove it with ALTER PROPERTY `"
+              + document.getType().getName() + "`.`" + p.getName() + "` REGEXP null");
+    return text;
+  }
+
+  /**
+   * The compiled REGEXP of {@code p}, refusing the write with the remedy when the pattern does not compile: only a schema
+   * written before invalid patterns were refused at declaration can carry one, and it loads with a warning.
+   */
+  private static Pattern regexpPatternOrRefuse(final Document document, final Property p) {
+    try {
+      return p.getRegexpPattern();
+    } catch (final PatternSyntaxException e) {
+      throwValidationException(document.getType(), p,
+          "has the REGEXP '" + p.getRegexp() + "', which is not a valid regular expression: " + e.getDescription()
+              + ". Remove it with ALTER PROPERTY `" + document.getType().getName() + "`.`" + p.getName() + "` REGEXP null");
+      return null; // unreachable: throwValidationException always throws
+    }
+  }
+
+  /** The class a value of {@code type} is held as in {@code database}, which is what its text form depends on. */
+  private static Class<?> heldClass(final Database database, final Type type) {
+    return type == Type.LINK ? RID.class : type.getJavaImplementation(database);
+  }
+
+  /** Why a value of {@code type} has no text a pattern can be matched against, or null when it has one. */
+  private static String noTextForm(final Type type) {
+    return switch (type) {
+      case BINARY, LIST, MAP, EMBEDDED, ARRAY_OF_SHORTS, ARRAY_OF_INTEGERS, ARRAY_OF_LONGS, ARRAY_OF_FLOATS, ARRAY_OF_DOUBLES ->
+          "is not applicable to type " + type + ": its values have no text form a pattern can describe";
+      default -> null;
+    };
+  }
+
+  /**
+   * The text the REGEXP of a property of {@code type} is matched against for {@code value}: the single definition shared by
+   * the write path, the check of the records already stored and, through {@link TextForm}, the declaration-time check, so
+   * the three cannot disagree about a type (issue #9992). The text of a scalar is its {@code toString()}, the value being
+   * held as the property's type by then. A LINK is matched as the RID of the record it points to, whatever the object the
+   * link arrived as: a selected record writes itself as {@code #1:0[n=0]}, a RID as {@code #1:0}, and the same link used to
+   * pass or fail depending on which of the two it was.
+   *
+   * @param value the value, never null: a null value is not matched against any pattern
+   *
+   * @return the text, or null for a type whose values have none ({@link #noTextForm}), which no pattern can be matched
+   * against
+   */
+  public static String regexpText(final Type type, final Object value) {
+    if (type == Type.LINK && value instanceof Identifiable identifiable)
+      return String.valueOf(identifiable.getIdentity());
+    if (noTextForm(type) != null)
+      return null;
+    return value.toString();
+  }
+
+  /**
+   * {@link #requireDateConstraintsSatisfiableUnder} for a change of {@code arcadedb.dateImplementation} or
+   * {@code arcadedb.dateTimeImplementation} to {@code implementation}, every other date setting staying as it is in force.
+   * Shared by {@code ALTER DATABASE} and the {@code set database setting} server command, so the two refuse the same
+   * changes (issues #9976, #9949). Any other setting is not checked. The caller holds the database's write lock, which
+   * {@code ALTER PROPERTY} takes too, so a pattern declared meanwhile is either checked here or checked against the new class.
+   *
+   * @param described the setting being changed and its new value, for the message
+   */
+  public static void requireDateImplementationChangeSatisfiable(final DatabaseInternal database,
+      final GlobalConfiguration setting, final Class<?> implementation, final String described) {
+    if (setting != GlobalConfiguration.DATE_IMPLEMENTATION && setting != GlobalConfiguration.DATE_TIME_IMPLEMENTATION)
+      return;
+    final BinarySerializer serializer = database.getSerializer();
+    requireDateConstraintsSatisfiableUnder(database, described,
+        setting == GlobalConfiguration.DATE_IMPLEMENTATION ? implementation : serializer.getDateImplementation(),
+        setting == GlobalConfiguration.DATE_TIME_IMPLEMENTATION ? implementation : serializer.getDateTimeImplementation(),
+        database.getSchema().getDateTimeFormat(), database.getSchema().getDateFormat());
+  }
+
+  /**
+   * Refuses a change of how the database holds or reads dates that would leave a DATE or DATETIME property with a constraint
+   * no value can satisfy (issue #9976). A REGEXP is matched against the text of the value, and that text is the
+   * {@code toString()} of the class the database holds the value as, which {@code arcadedb.dateImplementation} and
+   * {@code arcadedb.dateTimeImplementation} decide for the whole database: a pattern checked against one class at its
+   * declaration can match no text of the next one. A MIN or MAX is read through {@code arcadedb.dateFormat} and
+   * {@code arcadedb.dateTimeFormat} on every write, and a bound written in the old pattern can be unreadable in the new one.
+   * Either way every later write of the property would fail, which is what the declaration-time checks exist to prevent, so
+   * the change is refused naming the properties, before anything is changed. A pattern only left undecided under the new
+   * class is not refused but logged, as at its declaration.
+   * <p>
+   * The arguments are the settings as they would be after the change; only a property whose held class or whose patterns
+   * change is checked, so a constraint the change does not touch never blocks it.
+   *
+   * @param setting the setting being changed and its new value, for the message
+   */
+  public static void requireDateConstraintsSatisfiableUnder(final Database database, final String setting,
+      final Class<?> dateImplementation, final Class<?> dateTimeImplementation, final String dateTimeFormat,
+      final String dateFormat) {
+    final Schema schema = database.getSchema();
+    // one walk for both kinds of change: ALTER DATABASE on an implementation passes the formats in force, so only the
+    // patterns are checked, and the schema's format setters pass the implementations in force, so only the bounds are
+    final boolean formatsChanged = !dateTimeFormat.equals(schema.getDateTimeFormat()) || !dateFormat.equals(
+        schema.getDateFormat());
+
+    // one deadline for the whole walk, which runs under the write lock: however many properties carry a pattern, the lock
+    // is held for one search budget at most, and a pattern the budget did not settle is only warned about
+    final long deadline = TimeBoundRegex.newDeadline(REGEXP_SEARCH_TIMEOUT_MS);
+    final List<String> broken = new ArrayList<>();
+    for (final DocumentType type : schema.getTypes())
+      for (final Property p : type.getProperties()) {
+        final Class<?> held = heldClassUnder(p.getType(), dateImplementation, dateTimeImplementation);
+        if (held == null)
+          continue;
+        final String named = type.getName() + "." + p.getName();
+
+        if (p.getRegexp() != null && held != p.getType().getJavaImplementation(database)) {
+          final RegexpUsability usability = regexpUsability(p.getType(), held, p.getRegexp(), true, deadline);
+          if (usability.refusal() != null) {
+            // a pattern the class in force refuses too predates the declaration-time check, and is not this change's doing
+            if (regexpUsability(p.getType(), p.getType().getJavaImplementation(database), p.getRegexp(), true, deadline)
+                .refusal() == null)
+              broken.add(named + ": the REGEXP '" + p.getRegexp() + "' " + usability.refusal());
+          } else if (usability.doubt() != null)
+            LogManager.instance().log(DocumentValidator.class, Level.WARNING,
+                "After %s the REGEXP '%s' of property '%s' %s: if no value matches it, every write of the property fails. Remove it with ALTER PROPERTY `%s`.`%s` REGEXP null",
+                setting, p.getRegexp(), named, usability.doubt(), type.getName(), p.getName());
+        }
+
+        if (formatsChanged) {
+          checkDateBound(database, named, "MIN", p.getMin(), dateTimeFormat, dateFormat, broken);
+          checkDateBound(database, named, "MAX", p.getMax(), dateTimeFormat, dateFormat, broken);
+        }
+      }
+
+    if (!broken.isEmpty())
+      throw new CommandExecutionException("Cannot set " + setting + ": " + (broken.size() == 1 ? "a property" : broken.size()
+          + " properties") + " would be left with a constraint no value can satisfy, and every write of it would fail. "
+          + String.join("; ", broken) + ". Change or remove the constraint first (ALTER PROPERTY ... REGEXP null, MIN null, MAX null)");
+  }
+
+  /**
+   * The REGEXP of a DATE or DATETIME property that matches no text a value of the class the database holds it as NOW can be
+   * written as, so that every write of the property fails (issue #10104). The check {@link #requireDateConstraintsSatisfiableUnder}
+   * makes before a change, run after one instead: for the routes that put a class in force without a statement that can refuse
+   * - the context configuration an open reads, the public setters of the serializer, the apply of a replicated setting - and
+   * cannot be made to, since an open must not fail over a constraint. Only a pattern shown to match nothing is reported, not one
+   * the search could not settle, which {@link #requireDateConstraintsSatisfiableUnder} already warns about at the change.
+   * <p>
+   * The pattern was declared against some class, and the schema does not record which one, so every pattern is checked against
+   * the class in force. One search budget serves the whole walk, and a schema with no pattern on a date property - nearly all of
+   * them - costs a pass over its properties.
+   *
+   * @return one message per property, each naming it and the remedy, empty when every pattern can still match
+   */
+  public static List<String> findUnsatisfiableDateRegexps(final DatabaseInternal database) {
+    final BinarySerializer serializer = database.getSerializer();
+    List<String> found = null;
+    long deadline = 0L;
+    for (final DocumentType type : database.getSchema().getTypes())
+      for (final Property p : type.getProperties()) {
+        if (p.getRegexp() == null)
+          continue;
+        final Class<?> held = heldClassUnder(p.getType(), serializer.getDateImplementation(), serializer.getDateTimeImplementation());
+        if (held == null)
+          continue;
+
+        if (found == null) {
+          found = new ArrayList<>();
+          // one deadline for the whole walk, started when the first pattern is searched
+          deadline = TimeBoundRegex.newDeadline(REGEXP_SEARCH_TIMEOUT_MS);
+        }
+        final String refusal = regexpUsability(p.getType(), held, p.getRegexp(), true, deadline).refusal();
+        if (refusal != null)
+          found.add("the REGEXP '" + p.getRegexp() + "' of property '" + type.getName() + "." + p.getName() + "' " + refusal
+              + ": every write of the property fails. Remove it with ALTER PROPERTY `" + type.getName() + "`.`" + p.getName()
+              + "` REGEXP null, or hold the value as the class the pattern was written for (arcadedb.dateImplementation, "
+              + "arcadedb.dateTimeImplementation)");
+      }
+    return found == null ? List.of() : found;
+  }
+
+  /**
+   * Logs, one WARNING per property, what {@link #findUnsatisfiableDateRegexps} finds.
+   *
+   * @param cause what put the class in force, for the message
+   */
+  public static void warnAboutUnsatisfiableDateRegexps(final DatabaseInternal database, final String cause) {
+    for (final String finding : findUnsatisfiableDateRegexps(database))
+      LogManager.instance().log(DocumentValidator.class, Level.WARNING, "After %s, %s", cause, finding);
+  }
+
+  /**
+   * The class a value of {@code type} is held as when DATE is held as {@code dateImplementation} and DATETIME as
+   * {@code dateTimeImplementation}, or null for a type those two settings do not decide. The one place the mapping is
+   * written for the checks of a change of them, mirroring {@link Type#getJavaImplementation}; a test holds the two to
+   * agree on every type.
+   */
+  static Class<?> heldClassUnder(final Type type, final Class<?> dateImplementation, final Class<?> dateTimeImplementation) {
+    return switch (type) {
+      case DATE -> dateImplementation;
+      case DATETIME, DATETIME_SECOND -> dateTimeImplementation;
+      case DATETIME_MICROS, DATETIME_NANOS -> BinarySerializer.subMillisDateTimeImplementation(dateTimeImplementation);
+      default -> null;
+    };
+  }
+
+  /** Adds to {@code broken} a bound the formats in force read and the new ones would not. */
+  private static void checkDateBound(final Database database, final String named, final String side, final String bound,
+      final String dateTimeFormat, final String dateFormat, final List<String> broken) {
+    // a bound the formats in force cannot read either predates the declaration-time check
+    if (bound != null && !readableDate(database, bound, dateTimeFormat, dateFormat) && readableDate(database, bound,
+        database.getSchema().getDateTimeFormat(), database.getSchema().getDateFormat()))
+      broken.add(named + ": the " + side + " '" + bound + "' cannot be read as a date with the date format '" + dateFormat
+          + "' and the datetime format '" + dateTimeFormat + "'");
+  }
+
+  private static boolean readableDate(final Database database, final String text, final String dateTimeFormat,
+      final String dateFormat) {
+    try {
+      Type.parseDate(database, text, dateTimeFormat, dateFormat);
+      return true;
+    } catch (final RuntimeException e) {
+      return false;
+    }
+  }
+
+  /**
+   * @return false for a type whose values have no order and no size, so a MIN or MAX on it could never be checked: the
+   * write path would refuse every value (issue #9026)
+   */
+  public static boolean isBoundApplicable(final Type type) {
+    return switch (type) {
+      case BOOLEAN, LINK, EMBEDDED, OFFSET_TIME, LOCAL_TIME, ZONED_DATETIME, DURATION -> false;
+      default -> true;
+    };
+  }
+
+  /**
+   * What a MIN or MAX measures on a property of {@code type} (a length, a size, a value), or null for a type that takes no
+   * bound. Kept next to {@link #unreadableBound}, which groups the types the same way, so the two stay in step when a type is
+   * added. Two types with the same measure read a bound with the same meaning (#9645).
+   */
+  public static String boundMeasure(final Type type) {
+    if (!isBoundApplicable(type))
+      return null;
+    return switch (type) {
+      case STRING -> "number of characters";
+      case BINARY -> "number of bytes";
+      case LIST, MAP, ARRAY_OF_SHORTS, ARRAY_OF_INTEGERS, ARRAY_OF_LONGS, ARRAY_OF_FLOATS, ARRAY_OF_DOUBLES -> "number of items";
+      case BYTE, SHORT, INTEGER, LONG, FLOAT, DOUBLE, DECIMAL -> "numeric value";
+      case DATE, DATETIME, DATETIME_SECOND, DATETIME_MICROS, DATETIME_NANOS -> "date";
+      // a type no case above names takes no bound this method knows how to compare: refuse rather than call two of them equal
+      default -> null;
+    };
+  }
+
+  /**
+   * Why {@code bound} cannot serve as a MIN or MAX of a property of {@code type}, or null when it can. The bound is parsed
+   * exactly the way {@link #validateMinValue}/{@link #validateMaxValue} parse it on every write, so a bound accepted here
+   * never makes a later write fail on the bound itself (issue #9026): an INTEGER bound must be an int, not merely
+   * something {@link Type#convert} could round to one.
+   */
+  public static String unreadableBound(final Database database, final Type type, final String bound) {
+    if (bound == null)
+      return null;
+    try {
+      switch (type) {
+      case STRING, BINARY, LIST, MAP, ARRAY_OF_SHORTS, ARRAY_OF_INTEGERS, ARRAY_OF_LONGS, ARRAY_OF_FLOATS, ARRAY_OF_DOUBLES -> {
+        // a length, a size
+        final String unit = type == Type.STRING ? "characters" : type == Type.BINARY ? "bytes" : "items";
+        final int size;
+        try {
+          size = Integer.parseInt(bound);
+        } catch (final NumberFormatException e) {
+          return "cannot be read as a number of " + unit;
+        }
+        if (size < 0)
+          return "cannot be a negative number of " + unit;
+      }
+      case LONG -> Long.parseLong(bound);
+      case INTEGER, SHORT, BYTE -> Integer.parseInt(bound);
+      case FLOAT, DOUBLE -> {
+        // NaN compares false against everything, so a NaN bound would never be enforced
+        if (Double.isNaN(type == Type.FLOAT ? Float.parseFloat(bound) : Double.parseDouble(bound)))
+          return "cannot be NaN";
+      }
+      case DECIMAL -> new BigDecimal(bound);
+      case DATE, DATETIME, DATETIME_SECOND, DATETIME_MICROS, DATETIME_NANOS -> {
+        if (Type.convert(database, bound, Date.class) == null)
+          return "cannot be read as a date";
+      }
+      default -> {
+      }
+      }
+    } catch (final RuntimeException e) {
+      return "cannot be read as " + type;
+    }
+    return null;
+  }
+
+  private static boolean isScalarType(final Type type) {
+    return switch (type) {
+      case BOOLEAN, BYTE, SHORT, INTEGER, LONG, FLOAT, DOUBLE, DECIMAL, DATE, DATETIME, DATETIME_SECOND, DATETIME_MICROS,
+           DATETIME_NANOS -> true;
+      default -> false;
+    };
+  }
+
+  /**
+   * The properties of a type that carry an existence constraint at all - the only ones
+   * {@link #unmetExistenceConstraint} can answer anything but null for - polymorphic properties included.
+   * <p>
+   * Empty for a type that declares none, and that is what it is for (issue #7952): it lets a whole-database scan
+   * decide it has no question to ask of a type WITHOUT reading a single record of it, which is how the check stays
+   * free for the databases - the large majority - that define no {@code MANDATORY}/{@code NOTNULL} property.
+   * <p>
+   * An array rather than a list because the caller is a per-record scan loop: it walks this once per record and an
+   * iterator per record is an allocation per record on the one path whose cost is proportional to the size of the
+   * database. Computed once per type by the caller, never per record.
+   */
+  public static Property[] existenceConstrainedProperties(final DocumentType type) {
+    return type.getPolymorphicProperties().stream()
+        .filter(p -> p.isMandatory() || p.isNotNull())
+        .toArray(Property[]::new);
+  }
+
+  /**
+   * How one unsatisfied existence constraint reads for a record that IS ALREADY IN THE DATABASE, or null when the
+   * record satisfies it. Shared by the two callers that describe such a record - {@link DeferredExistenceChecks} at
+   * the end of the statement that left it incomplete, and {@code DatabaseChecker} when a scan meets it later
+   * (#7952) - so an operator reads the same sentence about the same defect whichever of them reported it.
+   * <p>
+   * Names the property and not the value, deliberately: a NOT NULL violation has no value to quote, and a MANDATORY
+   * one has no property to quote it from. The RID is left to the caller, which has its own place for it.
+   */
+  public static String describeUnmetExistenceConstraint(final Document record, final Property property) {
+    return describeUnmetExistenceConstraint(record, property.getName(), unmetExistenceConstraint(record, property));
+  }
+
+  /** The sentence for a constraint already found unmet, so a caller that tested prospective flags words it the same way. */
+  public static String describeUnmetExistenceConstraint(final Document record, final String propertyName,
+      final ExistenceConstraint unmet) {
+    if (unmet == null)
+      return null;
+
+    final String named = "property '" + record.getType().getName() + "." + propertyName + "'";
+    return unmet == ExistenceConstraint.MANDATORY ?
+        named + " is mandatory, but was never set" :
+        named + " cannot be null";
+  }
+
+  /**
+   * @return true when an existence constraint the document does not satisfy has been deferred to the end of the
+   * statement instead of being raised here - see {@link DeferredExistenceChecks}
+   */
+  private static boolean validateFieldInternal(final MutableDocument document, final Property p, final long regexDeadline)
+      throws ValidationException {
+    boolean deferred = false;
+
+    final ExistenceConstraint unmetExistence = unmetExistenceConstraint(document, p);
+    if (unmetExistence != null) {
+      if (DeferredExistenceChecks.defer(document))
+        deferred = true;
+      else if (unmetExistence == ExistenceConstraint.MANDATORY)
+        throwValidationException(document.getType(), p, "is mandatory, but not found on record: " + document);
+      else
+        // NULLITY
+        throwValidationException(document.getType(), p, "cannot be null, record: " + document);
+    }
+
+    final Object fieldValue = document.get(p.getName());
+
+    if (fieldValue != null) {
+      final Pattern regexp = regexpPatternOrRefuse(document, p);
+      if (regexp != null)
+        // REGEXP - bounded against catastrophic backtracking (issue #5886): this runs on every insert/update of
+        // a validated property, reachable through any write path (REST, any wire protocol) with no query
+        // privileges needed, so an admin-defined pattern with a vulnerable shape (classic email/URL validation
+        // regexes are notorious for this) combined with an attacker-supplied field value is enough to hang a
+        // worker thread indefinitely.
+        if (!TimeBoundRegex.matchesUntil(regexp, regexpTextOrRefuse(document, p, fieldValue), regexDeadline))
+          // the pattern matched, not a second read of the property that a concurrent ALTER PROPERTY may have changed
+          throwValidationException(document.getType(), p,
+              "does not match the regular expression '" + regexp.pattern() + "'. Field value is: " + fieldValue + ", record: "
+                  + document);
+
+      final Type propertyType = p.getType();
+
+      if (propertyType != null) {
+        validateEmbeddedValues(document, p, propertyType, fieldValue);
+      }
+
+      if (p.getMin() != null) {
+        validateMinValue(document, p, fieldValue, p.getMin());
+      }
+
+      if (p.getMax() != null) {
+        validateMaxValue(document, p, fieldValue, p.getMax());
+      }
+    }
+
+    if (p.isReadonly()) {
+      if (document.isDirty() && document.getIdentity() != null) {
+        // document.getDatabase() returns the wrapper instance (e.g. RaftReplicatedDatabase) when
+        // the database is HA-wrapped, so we must unwrap to the embedded LocalDatabase before
+        // calling LocalDatabase-specific APIs. Issue #4144.
+        final LocalDatabase embedded = (LocalDatabase) ((DatabaseInternal) document.getDatabase()).getEmbedded();
+        final Document originalDocument = embedded.getOriginalDocument(document);
+        final Object originalFieldValue = originalDocument.get(p.getName());
+        if (!sameReadonlyValue(fieldValue, originalFieldValue))
+          throwValidationException(document.getType(), p,
+              "is immutable and cannot be altered. Field value is: " + printableValue(fieldValue));
+      }
+    }
+
+    return deferred;
+  }
+
+  /**
+   * Content equality for the READONLY check (issue #9023). BINARY and ARRAY_OF_* values are Java arrays, whose
+   * {@code equals()} is identity, and the current and stored values are always two independently deserialized
+   * instances: comparing them with {@link Objects#equals} refused every update of the record, even one that did not
+   * touch the property. Arrays are compared by content, and lists, maps and embedded documents element by element, so
+   * an array nested inside them is compared the same way.
+   */
+  static boolean sameReadonlyValue(final Object a, final Object b) {
+    if (a == b)
+      return true;
+    if (a == null || b == null)
+      return false;
+
+    if (a.getClass().isArray() || b.getClass().isArray()) {
+      if (a instanceof Object[] aa && b instanceof Object[] ba) {
+        if (aa.length != ba.length)
+          return false;
+        for (int i = 0; i < aa.length; i++)
+          if (!sameReadonlyValue(aa[i], ba[i]))
+            return false;
+        return true;
+      }
+      // PRIMITIVE ARRAYS OF THE SAME COMPONENT TYPE ARE COMPARED BY CONTENT, ANY OTHER MIX IS A CHANGE
+      return Objects.deepEquals(a, b);
+    }
+
+    if (a instanceof List<?> al && b instanceof List<?> bl) {
+      if (al.size() != bl.size())
+        return false;
+      final Iterator<?> ai = al.iterator();
+      final Iterator<?> bi = bl.iterator();
+      while (ai.hasNext())
+        if (!sameReadonlyValue(ai.next(), bi.next()))
+          return false;
+      return true;
+    }
+
+    if (a instanceof Map<?, ?> am && b instanceof Map<?, ?> bm)
+      return sameReadonlyMap(am, bm);
+
+    if (a instanceof EmbeddedDocument ad && b instanceof EmbeddedDocument bd)
+      return Objects.equals(ad.getTypeName(), bd.getTypeName()) && sameReadonlyMap(ad.toMap(false), bd.toMap(false));
+
+    return a.equals(b);
+  }
+
+  private static boolean sameReadonlyMap(final Map<?, ?> a, final Map<?, ?> b) {
+    if (a.size() != b.size())
+      return false;
+    for (final Map.Entry<?, ?> entry : a.entrySet()) {
+      final Object key = entry.getKey();
+      if (!b.containsKey(key) || !sameReadonlyValue(entry.getValue(), b.get(key)))
+        return false;
+    }
+    return true;
+  }
+
+  /** The value as the refusal message shows it: arrays by content, also inside lists and maps, where toString() prints [B@1a2b. */
+  private static String printableValue(final Object value) {
+    final StringBuilder buffer = new StringBuilder();
+    appendPrintable(buffer, value);
+    return buffer.toString();
+  }
+
+  private static void appendPrintable(final StringBuilder buffer, final Object value) {
+    switch (value) {
+    case byte[] array -> buffer.append(Arrays.toString(array));
+    case short[] array -> buffer.append(Arrays.toString(array));
+    case int[] array -> buffer.append(Arrays.toString(array));
+    case long[] array -> buffer.append(Arrays.toString(array));
+    case float[] array -> buffer.append(Arrays.toString(array));
+    case double[] array -> buffer.append(Arrays.toString(array));
+    case char[] array -> buffer.append(Arrays.toString(array));
+    case boolean[] array -> buffer.append(Arrays.toString(array));
+    case Object[] array -> appendPrintable(buffer, Arrays.asList(array));
+    case Collection<?> collection -> {
+      buffer.append('[');
+      int i = 0;
+      for (final Object element : collection) {
+        if (i++ > 0)
+          buffer.append(", ");
+        appendPrintable(buffer, element);
+      }
+      buffer.append(']');
+    }
+    case Map<?, ?> map -> {
+      buffer.append('{');
+      int i = 0;
+      for (final Map.Entry<?, ?> entry : map.entrySet()) {
+        if (i++ > 0)
+          buffer.append(", ");
+        buffer.append(entry.getKey()).append('=');
+        appendPrintable(buffer, entry.getValue());
+      }
+      buffer.append('}');
+    }
+    case null, default -> buffer.append(value);
+    }
+  }
+
+  private static void validateMaxValue(final Document document, final Property p, final Object fieldValue, final String max) {
+    // CHECK MAX VALUE
+    final Type type = p.getType();
+    switch (type) {
+    case LONG -> {
+      final long maxAsLong = Long.parseLong(max);
+      if (((Number) fieldValue).longValue() > maxAsLong)
+        throwValidationException(document.getType(), p, "value " + fieldValue + " is greater than " + max);
+    }
+    case INTEGER -> {
+      final int maxAsInteger = Integer.parseInt(max);
+      if (((Number) fieldValue).intValue() > maxAsInteger)
+        throwValidationException(document.getType(), p, "value " + fieldValue + " is greater than " + max);
+    }
+    case SHORT -> {
+      final int maxAsInteger = Integer.parseInt(max);
+      if (((Number) fieldValue).shortValue() > maxAsInteger)
+        throwValidationException(document.getType(), p, "value " + fieldValue + " is greater than " + max);
+    }
+    case BYTE -> {
+      final int maxAsInteger = Integer.parseInt(max);
+      if (((Number) fieldValue).byteValue() > maxAsInteger)
+        throwValidationException(document.getType(), p, "value " + fieldValue + " is greater than " + max);
+    }
+    case FLOAT -> {
+      final float maxAsFloat = Float.parseFloat(max);
+      if (((Number) fieldValue).floatValue() > maxAsFloat)
+        throwValidationException(document.getType(), p, "value " + fieldValue + " is greater than " + max);
+    }
+    case DOUBLE -> {
+      final double maxAsDouble = Double.parseDouble(max);
+      if (((Number) fieldValue).doubleValue() > maxAsDouble)
+        throwValidationException(document.getType(), p, "value " + fieldValue + " is greater than " + max);
+    }
+    case DECIMAL -> {
+      final BigDecimal maxAsDecimal = new BigDecimal(max);
+      if (((BigDecimal) fieldValue).compareTo(maxAsDecimal) > 0)
+        throwValidationException(document.getType(), p, "value " + fieldValue + " is greater than " + max);
+    }
+    case STRING -> {
+      final int maxAsInteger = Integer.parseInt(max);
+      if (fieldValue.toString().length() > maxAsInteger)
+        throwValidationException(document.getType(), p, "contains more characters than " + max + " requested");
+    }
+    case DATE, DATETIME, DATETIME_SECOND, DATETIME_MICROS, DATETIME_NANOS -> {
+      final Date maxAsDate = boundAsDate(document, p, max, "max");
+      final Date fieldValueAsDate = boundAsDate(document, p, fieldValue, "value");
+      if (fieldValueAsDate.compareTo(maxAsDate) > 0)
+        throwValidationException(document.getType(), p,
+            "contains the date " + fieldValue + " which is after the last acceptable date (" + max + ")");
+    }
+    case BINARY -> {
+      final int maxAsInteger = Integer.parseInt(max);
+      if (fieldValue instanceof Binary binary) {
+        if (binary.size() > maxAsInteger)
+          throwValidationException(document.getType(), p, "contains more bytes than " + max + " requested");
+      } else if (((byte[]) fieldValue).length > maxAsInteger)
+        throwValidationException(document.getType(), p, "contains more bytes than " + max + " requested");
+    }
+    case LIST -> {
+      final int maxAsInteger = Integer.parseInt(max);
+      if (((Collection) fieldValue).size() > maxAsInteger)
+        throwValidationException(document.getType(), p, "contains more items than " + max + " requested");
+    }
+    case MAP -> {
+      final int maxAsInteger = Integer.parseInt(max);
+      if (((Map) fieldValue).size() > maxAsInteger)
+        throwValidationException(document.getType(), p, "contains more items than " + max + " requested");
+    }
+    case ARRAY_OF_SHORTS, ARRAY_OF_INTEGERS, ARRAY_OF_LONGS, ARRAY_OF_FLOATS, ARRAY_OF_DOUBLES -> {
+      // the number of elements, as for a LIST (issue #9026)
+      final int maxAsInteger = Integer.parseInt(max);
+      if (sizeOf(document, p, fieldValue) > maxAsInteger)
+        throwValidationException(document.getType(), p, "contains more items than " + max + " requested");
+    }
+    default -> throwValidationException(document.getType(), p, "value " + fieldValue + " is greater than " + max);
+    }
+  }
+
+  private static void validateMinValue(final Document document, final Property p, final Object fieldValue, final String min) {
+    // CHECK MIN VALUE
+    final ValidationResult result = switch (p.getType()) {
+      case LONG -> {
+        final long minAsLong = Long.parseLong(min);
+        if (((Number) fieldValue).longValue() < minAsLong)
+          yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
+        yield new ValidationResult(false, null);
+      }
+      case INTEGER -> {
+        final int minAsInteger = Integer.parseInt(min);
+        if (((Number) fieldValue).intValue() < minAsInteger)
+          yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
+        yield new ValidationResult(false, null);
+      }
+      case SHORT -> {
+        final int minAsInteger = Integer.parseInt(min);
+        if (((Number) fieldValue).shortValue() < minAsInteger)
+          yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
+        yield new ValidationResult(false, null);
+      }
+      case BYTE -> {
+        final int minAsInteger = Integer.parseInt(min);
+        if (((Number) fieldValue).byteValue() < minAsInteger)
+          yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
+        yield new ValidationResult(false, null);
+      }
+      case FLOAT -> {
+        final float minAsFloat = Float.parseFloat(min);
+        if (((Number) fieldValue).floatValue() < minAsFloat)
+          yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
+        yield new ValidationResult(false, null);
+      }
+      case DOUBLE -> {
+        final double minAsDouble = Double.parseDouble(min);
+        if (((Number) fieldValue).doubleValue() < minAsDouble)
+          yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
+        yield new ValidationResult(false, null);
+      }
+      case DECIMAL -> {
+        final BigDecimal minAsDecimal = new BigDecimal(min);
+        if (((BigDecimal) fieldValue).compareTo(minAsDecimal) < 0)
+          yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
+        yield new ValidationResult(false, null);
+      }
+      case STRING -> {
+        final int minAsInteger = Integer.parseInt(min);
+        if (fieldValue.toString().length() < minAsInteger)
+          yield new ValidationResult(true, "contains fewer characters than " + min + " requested");
+        yield new ValidationResult(false, null);
+      }
+      case DATE, DATETIME, DATETIME_SECOND, DATETIME_MICROS, DATETIME_NANOS -> {
+        final Date minAsDate = boundAsDate(document, p, min, "min");
+        final Date fieldValueAsDate = boundAsDate(document, p, fieldValue, "value");
+        if (fieldValueAsDate.compareTo(minAsDate) < 0)
+          yield new ValidationResult(true,
+              "contains the date " + fieldValue + " which precedes the first acceptable date (" + min + ")");
+        yield new ValidationResult(false, null);
+      }
+      case BINARY -> {
+        final int minAsInteger = Integer.parseInt(min);
+        if (fieldValue instanceof Binary binary) {
+          if (binary.size() < minAsInteger)
+            yield new ValidationResult(true, "contains fewer bytes than " + min + " requested");
+        } else if (((byte[]) fieldValue).length < minAsInteger)
+          yield new ValidationResult(true, "contains fewer bytes than " + min + " requested");
+        yield new ValidationResult(false, null);
+      }
+      case LIST -> {
+        final int minAsInteger = Integer.parseInt(min);
+        if (((Collection) fieldValue).size() < minAsInteger)
+          yield new ValidationResult(true, "contains fewer items than " + min + " requested");
+        yield new ValidationResult(false, null);
+      }
+      case MAP -> {
+        final int minAsInteger = Integer.parseInt(min);
+        if (((Map) fieldValue).size() < minAsInteger)
+          yield new ValidationResult(true, "contains fewer items than " + min + " requested");
+        yield new ValidationResult(false, null);
+      }
+      case ARRAY_OF_SHORTS, ARRAY_OF_INTEGERS, ARRAY_OF_LONGS, ARRAY_OF_FLOATS, ARRAY_OF_DOUBLES -> {
+        // the number of elements, as for a LIST (issue #9026)
+        final int minAsInteger = Integer.parseInt(min);
+        if (sizeOf(document, p, fieldValue) < minAsInteger)
+          yield new ValidationResult(true, "contains fewer items than " + min + " requested");
+        yield new ValidationResult(false, null);
+      }
+      default -> new ValidationResult(true, "value " + fieldValue + " is less than " + min);
+    };
+
+    if (result.hasError)
+      throwValidationException(document.getType(), p, result.message);
+  }
+
+  private record ValidationResult(boolean hasError, String message) {
+  }
+
+  /** The number of elements of an ARRAY_OF_* value: a primitive or boxed array, or a collection not converted yet. */
+  private static int sizeOf(final Document document, final Property p, final Object value) {
+    if (value instanceof Collection<?> collection)
+      return collection.size();
+    if (!value.getClass().isArray())
+      throwValidationException(document.getType(), p, "has been declared as " + p.getType() + " but the value is not an array: " + value);
+    return Array.getLength(value);
+  }
+
+  private static void validateEmbeddedValues(final Document document, final Property p, final Type propertyType,
+      final Object fieldValue) {
+    final String ofType = p.getOfType();
+
+    // CHECK EMBEDDED VALUES
+    switch (propertyType) {
+    case LINK: {
+      if (fieldValue instanceof EmbeddedDocument)
+        throwValidationException(document.getType(), p,
+            "has been declared as LINK but an EMBEDDED document is used. Value: " + fieldValue);
+
+      if (ofType != null && !linkTargetTypeCheckDeferred()) {
+        final RID rid = ((Identifiable) fieldValue).getIdentity();
+        final DocumentType embSchemaType = document.getDatabase().getSchema().getTypeByBucketId(rid.getBucketId());
+        if (embSchemaType == null || !embSchemaType.instanceOf(ofType))
+          throwValidationException(document.getType(), p, "has been declared as LINK of '" + ofType + "' but a link to " + (
+              embSchemaType != null ? "type '" + embSchemaType + "'" : "a record in a bucket that belongs to no type") + " is used. Value: "
+              + fieldValue);
+      }
+    }
+    break;
+
+    case EMBEDDED: {
+      if (!(fieldValue instanceof EmbeddedDocument))
+        throwValidationException(document.getType(), p,
+            "has been declared as EMBEDDED but an incompatible type is used. Value: " + fieldValue);
+
+      if (ofType != null) {
+        final DocumentType embSchemaType = ((EmbeddedDocument) fieldValue).getType();
+        if (!embSchemaType.instanceOf(ofType))
+          throwValidationException(document.getType(), p,
+              "has been declared as EMBEDDED of '" + ofType + "' but a document of type '" + embSchemaType
+                  + "' is used. Value: " + fieldValue);
+      }
+      if (fieldValue instanceof MutableEmbeddedDocument embeddedDocument)
+        embeddedDocument.validate();
+    }
+    break;
+
+    case LIST: {
+      if (!(fieldValue instanceof List))
+        throwValidationException(document.getType(), p,
+            "has been declared as LIST but an incompatible type is used. Value: " + fieldValue);
+
+      final Type embType = ofType != null ? Type.getTypeByName(ofType) : null;
+
+      for (final Object item : ((List<?>) fieldValue)) {
+        validateCollectionElement(document, p, ofType, embType, item, false, fieldValue);
+
+        if (item instanceof MutableEmbeddedDocument embeddedDocument)
+          embeddedDocument.validate();
+      }
+    }
+    break;
+
+    case MAP: {
+      if (!(fieldValue instanceof Map))
+        throwValidationException(document.getType(), p,
+            "has been declared as MAP but an incompatible type is used. Value: " + fieldValue);
+
+      final Type embType = ofType != null ? Type.getTypeByName(ofType) : null;
+
+      for (final Object item : ((Map<?, ?>) fieldValue).values()) {
+        validateCollectionElement(document, p, ofType, embType, item, true, fieldValue);
+
+        if (item instanceof MutableEmbeddedDocument embeddedDocument)
+          embeddedDocument.validate();
+      }
+    }
+    break;
+    }
+  }
+
+  private static String declaredAs(final boolean isMap, final String ofType) {
+    return isMap ? "a MAP of <String,'" + ofType + "'>" : "LIST of '" + ofType + "'";
+  }
+
+  /**
+   * Checks one element of a {@code LIST OF} / {@code MAP OF} property against the declared {@code ofType}.
+   * <p>
+   * A scalar {@code ofType} accepts the Java types the schema coerces to it; for the date family that is any date value,
+   * because {@code Type.getTypeByValue()} only answers DATETIME for them and could never match DATE or a precision type
+   * (#9111). A document {@code ofType} accepts an embedded document of that type or a link to a record of it, and
+   * refuses everything else: a map has already been turned into an embedded document by the write path, so a value that
+   * is still a plain scalar or map here is not one (#9111).
+   */
+  private static void validateCollectionElement(final Document document, final Property p, final String ofType,
+      final Type embType, final Object item, final boolean isMap, final Object fieldValue) {
+    if (ofType == null || (item == null && embType == null))
+      return;
+
+    if (embType != null) {
+      if (Type.getTypeByValue(item) != embType && !(embType.isDateOrDateTime() && Type.isDateValue(item)))
+        throwValidationException(document.getType(), p,
+            "has been declared as " + declaredAs(isMap, ofType) + " but a value of type '" + Type.getTypeByValue(item) + "' is used. Value: "
+                + fieldValue);
+    } else if (item instanceof EmbeddedDocument embeddedDocument) {
+      if (!embeddedDocument.getType().instanceOf(ofType))
+        throwValidationException(document.getType(), p,
+            "has been declared as " + declaredAs(isMap, ofType) + " but an embedded document of type '" + embeddedDocument.getType().getName()
+                + "' is used. Value: " + fieldValue);
+    } else if (item instanceof Identifiable identifiable) {
+      if (!linkTargetTypeCheckDeferred()) {
+        final RID rid = identifiable.getIdentity();
+        final DocumentType embSchemaType = document.getDatabase().getSchema().getTypeByBucketId(rid.getBucketId());
+        if (embSchemaType == null || !embSchemaType.instanceOf(ofType)) {
+          throwValidationException(document.getType(), p, "has been declared as " + declaredAs(isMap, ofType) + " but a link to " + (
+              embSchemaType != null ? "type '" + embSchemaType.getName() + "'" : "a record in a bucket that belongs to no type")
+              + " is used. Value: " + fieldValue);
+        }
+      }
+    } else if (!(item instanceof String link && RID.is(link)))
+      // a link written as a "#bucket:position" string is what JSON and HTTP clients send, and has always been accepted
+      throwValidationException(document.getType(), p,
+          "has been declared as " + declaredAs(isMap, ofType) + " but a value that is not a document of that type is used (" + item.getClass()
+              .getSimpleName() + "). Value: " + fieldValue);
+  }
+
+  /**
+   * Reads one side of a DATE/DATETIME {@code min}/{@code max} comparison, reporting a value neither side can read as
+   * the schema layer's own {@link ValidationException} rather than letting the conversion's
+   * {@link IllegalArgumentException} escape validation.
+   * <p>
+   * This is a write-time check, so the STRICT conversion is the right one - a bound or a value that cannot be read
+   * must not be quietly treated as absent. What issue #8090 changed is only how that failure is reported: the
+   * conversion used to answer {@code null} here, which then became an NPE on the comparison below. Naming the side
+   * that could not be read turns that into something the caller can act on.
+   * <p>
+   * The precision-bearing types reach here at all now: {@code DATETIME_MICROS} and its siblings used to fall through
+   * to the {@code default} arm, which reports a violation UNCONDITIONALLY, so setting a MIN or a MAX on such a
+   * property failed every subsequent write to it whatever the value was - on the very type issue #8090 was reported
+   * on.
+   * <p>
+   * {@link Date} is the frame deliberately, not for convenience: the two sides arrive by different routes - the
+   * bound is always a String out of the schema, the value is whatever the write path stored - and {@code Date} is
+   * where those routes agree. A stored {@code LocalDateTime} converts back through the same UTC convention that
+   * produced it, and a bound String is read in the database's own zone, so both name the same instant. Reading both
+   * into {@code LocalDateTime} instead does NOT agree: that conversion is a wall clock for one side and a UTC
+   * rendering for the other, and the comparison comes out skewed by the offset.
+   * <p>
+   * The cost is that a bound is compared at millisecond precision even on a {@code DATETIME_MICROS} property.
+   * Tightening that means settling which frame a date bound is written in, which is a question of its own and not
+   * one this fix answers.
+   */
+  private static Date boundAsDate(final Document document, final Property p, final Object value, final String side) {
+    try {
+      return (Date) Type.convert(document.getDatabase(), value, Date.class);
+    } catch (final IllegalArgumentException e) {
+      throwValidationException(document.getType(), p, "has a " + side + " that is not a readable date: " + value);
+      return null; // unreachable: throwValidationException always throws
+    }
+  }
+
+  private static void throwValidationException(final DocumentType type, final Property p, final String message)
+      throws ValidationException {
+    throw new ValidationException("The property '" + type.getName() + "." + p.getName() + "' " + message);
+  }
+}
