@@ -1,0 +1,112 @@
+<!-- Login Page (replaces modal popup) -->
+<div id="loginPage" style="display: none;">
+  <div class="login-page">
+
+    <!-- Left: Branding Panel -->
+    <div class="login-brand-panel">
+      <canvas id="loginNetworkCanvas" class="login-network-canvas"></canvas>
+      <div class="login-brand-overlay"></div>
+
+      <div class="login-brand-content">
+        <div class="login-brand-logo">
+          <a href="https://arcadedb.com" target="_blank" rel="noopener noreferrer">
+            <img src="images/arcadedb-logo-small.png" alt="ArcadeDB" />
+          </a>
+        </div>
+
+        <h1 class="login-brand-headline">The Next Generation<br/>Multi-Model DBMS</h1>
+        <p class="login-brand-sub">One database. Every data model. Extreme performance.</p>
+
+        <div class="login-features">
+          <div class="login-feature-pill"><i class="fa fa-diagram-project"></i> Graph</div>
+          <div class="login-feature-pill"><i class="fa fa-file-lines"></i> Document</div>
+          <div class="login-feature-pill"><i class="fa fa-key"></i> Key/Value</div>
+          <div class="login-feature-pill"><i class="fa fa-magnifying-glass"></i> Search</div>
+          <div class="login-feature-pill"><i class="fa fa-chart-line"></i> Time Series</div>
+          <div class="login-feature-pill"><i class="fa fa-cube"></i> Vector</div>
+        </div>
+
+        <div class="login-brand-stats">
+          <div class="login-stat">
+            <div class="login-stat-value">6</div>
+            <div class="login-stat-label">Data Models</div>
+          </div>
+          <div class="login-stat-divider"></div>
+          <div class="login-stat">
+            <div class="login-stat-value">5+</div>
+            <div class="login-stat-label">Query Languages</div>
+          </div>
+          <div class="login-stat-divider"></div>
+          <div class="login-stat">
+            <div class="login-stat-value">ACID</div>
+            <div class="login-stat-label">Transactions</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="login-brand-footer">
+        <div class="login-brand-links">
+          <a href="https://docs.arcadedb.com" target="_blank" rel="noopener noreferrer" class="login-brand-link">
+            <i class="fa fa-book"></i> Docs
+          </a>
+          <span class="login-brand-link-sep">&middot;</span>
+          <a href="https://discord.gg/NEVx3bSh" target="_blank" rel="noopener noreferrer" class="login-brand-link">
+            <i class="fa-brands fa-discord"></i> Discord
+          </a>
+          <span class="login-brand-link-sep">&middot;</span>
+          <a href="https://github.com/ArcadeData/arcadedb/issues" target="_blank" rel="noopener noreferrer" class="login-brand-link">
+            <i class="fa-brands fa-github"></i> Issues
+          </a>
+        </div>
+        <div class="login-brand-copyright">
+          Copyright &copy; 2021-present Arcade Data Ltd &middot; Apache 2.0 License
+        </div>
+      </div>
+    </div>
+
+    <!-- Right: Login Form Panel -->
+    <div class="login-form-panel">
+      <div class="login-form-wrapper">
+        <div class="login-form-header">
+          <div class="login-form-icon">
+            <i class="fa fa-terminal"></i>
+          </div>
+          <h2 class="login-form-title">Welcome to Studio</h2>
+          <p class="login-form-subtitle">Sign in to manage your databases</p>
+        </div>
+
+        <div id="loginForm" class="login-form-fields">
+          <div class="login-field-group">
+            <label for="inputUserName" class="login-field-label">Username</label>
+            <div class="login-field-input-wrap">
+              <i class="fa fa-user login-field-icon"></i>
+              <input type="text" id="inputUserName" class="login-field-input" placeholder="Enter your username" autocomplete="username" required autofocus />
+            </div>
+          </div>
+
+          <div class="login-field-group">
+            <label for="inputUserPassword" class="login-field-label">Password</label>
+            <div class="login-field-input-wrap">
+              <i class="fa fa-lock login-field-icon"></i>
+              <input type="password" id="inputUserPassword" class="login-field-input" placeholder="Enter your password" autocomplete="current-password" required />
+            </div>
+          </div>
+
+          <button data-on-click="login" class="login-submit-btn" type="button">
+            <span class="login-submit-text">Sign In</span>
+            <i class="fa fa-arrow-right login-submit-arrow"></i>
+            <img id="loginSpinner" class="login-submit-spinner" src="images/color-spin-small.svg" style="display: none" />
+          </button>
+        </div>
+
+        <div class="login-form-footer">
+          <div class="login-form-footer-line"></div>
+          <span class="login-form-footer-text">ArcadeDB Studio</span>
+          <div class="login-form-footer-line"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="js/studio-login.js"></script>

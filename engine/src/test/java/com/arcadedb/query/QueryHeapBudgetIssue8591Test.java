@@ -34,7 +34,6 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -334,48 +333,67 @@ class QueryHeapBudgetIssue8591Test extends TestHelper {
     // ROOM FOR TWO OF THEM AT ONCE, NOT FOR SIX
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue((baseline + 5 * single / 2) / MB + 1);
 
-    final int threads = 6;
+    // If all six start together, each can hold a partial reservation and all can be refused. Establish one complete
+    // reservation first, then keep it while the other queries compete for the remaining budget.
+    final int threads = 5;
     final CountDownLatch holding = new CountDownLatch(threads);
     final AtomicInteger completed = new AtomicInteger();
     final AtomicInteger refused = new AtomicInteger();
     final ConcurrentLinkedQueue<Throwable> unexpected = new ConcurrentLinkedQueue<>();
     final Thread[] workers = new Thread[threads];
-    for (int t = 0; t < threads; t++) {
-      workers[t] = new Thread(() -> {
-        boolean counted = false;
-        try (final ResultSet rs = database.query("sql", query)) {
-          // THE FIRST ROW SORTS THE WHOLE BUFFER: EVERY QUERY THAT GOT ITS SHARE HOLDS IT UNTIL ALL OF THEM TRIED
-          rs.hasNext();
-          holding.countDown();
-          counted = true;
-          holding.await(30, TimeUnit.SECONDS);
-          long rows = 0;
-          while (rs.hasNext()) {
-            rs.next();
-            ++rows;
-          }
-          if (rows == ROWS)
-            completed.incrementAndGet();
-        } catch (final QueryHeapBudgetExceededException e) {
-          refused.incrementAndGet();
-        } catch (final Throwable e) {
-          unexpected.add(e);
-        } finally {
-          if (!counted)
-            holding.countDown();
+    try (final ResultSet first = database.query("sql", query)) {
+      assertThat(first.hasNext()).isTrue();
+      try {
+        for (int t = 0; t < threads; t++) {
+          workers[t] = new Thread(() -> {
+            boolean counted = false;
+            try (final ResultSet rs = database.query("sql", query)) {
+              // A successful sort holds its buffer until every competitor has either filled one or been refused.
+              rs.hasNext();
+              holding.countDown();
+              counted = true;
+              holding.await();
+              long rows = 0;
+              while (rs.hasNext()) {
+                rs.next();
+                ++rows;
+              }
+              if (rows == ROWS)
+                completed.incrementAndGet();
+            } catch (final QueryHeapBudgetExceededException e) {
+              refused.incrementAndGet();
+            } catch (final Throwable e) {
+              unexpected.add(e);
+            } finally {
+              if (!counted)
+                holding.countDown();
+            }
+          });
+          workers[t].start();
         }
-      });
-      workers[t].start();
+        for (final Thread worker : workers) {
+          worker.join(120_000);
+          assertThat(worker.isAlive()).as("the worker finished").isFalse();
+        }
+      } finally {
+        // Do not leave successful workers waiting at the barrier if a worker or the test itself fails.
+        while (holding.getCount() > 0)
+          holding.countDown();
+        for (final Thread worker : workers)
+          if (worker != null && worker.isAlive())
+            worker.interrupt();
+      }
+      assertThat(unexpected).isEmpty();
+      assertThat(completed.get() + refused.get()).isEqualTo(threads);
+      assertThat(completed.get()).isBetween(0, 1);
+      assertThat(refused.get()).isGreaterThanOrEqualTo(threads - 1);
+      long firstRows = 0;
+      while (first.hasNext()) {
+        first.next();
+        ++firstRows;
+      }
+      assertThat(firstRows).isEqualTo(ROWS);
     }
-    for (final Thread worker : workers) {
-      worker.join(60_000);
-      assertThat(worker.isAlive()).as("the worker finished").isFalse();
-    }
-
-    assertThat(unexpected).isEmpty();
-    assertThat(completed.get() + refused.get()).isEqualTo(threads);
-    assertThat(completed.get()).isBetween(1, 2);
-    assertThat(refused.get()).isGreaterThanOrEqualTo(threads - 2);
     assertThat(QueryHeapBudget.getReservedBytes()).isLessThanOrEqualTo(baseline);
   }
 

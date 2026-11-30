@@ -105,6 +105,15 @@ class Issue9849ServerRoutesIoThreadDispatchTest extends BaseGraphServerTest {
     put("POST /api/v1/vector/{database}/search", Dispatch.ALWAYS);
     put("POST /api/v1/vector/{database}/hybrid", Dispatch.ALWAYS);
     put("POST /api/v1/vector/{database}/fulltext", Dispatch.ALWAYS);
+    // Selections (F1, docs/spork/03-f1-selections-design.md): every operation reads a body and runs a query
+    put("POST /api/v1/selection/{database}/save", Dispatch.ALWAYS);
+    put("POST /api/v1/selection/{database}/combine", Dispatch.ALWAYS);
+    put("POST /api/v1/selection/{database}/compare", Dispatch.ALWAYS);
+    put("POST /api/v1/selection/{database}/venn", Dispatch.ALWAYS);
+    put("POST /api/v1/selection/{database}/get", Dispatch.ALWAYS);
+    put("POST /api/v1/selection/{database}/members", Dispatch.ALWAYS);
+    put("POST /api/v1/selection/{database}/drop", Dispatch.ALWAYS);
+    put("POST /api/v1/selection/{database}/purge", Dispatch.ALWAYS);
 
     // In-memory: the set of installed database names, one name looked up in it, the operations registry.
     put("GET /api/v1/databases", Dispatch.NEVER);
@@ -112,6 +121,8 @@ class Issue9849ServerRoutesIoThreadDispatchTest extends BaseGraphServerTest {
     put("GET /api/v1/progress/{database}", Dispatch.NEVER);
     // In-memory: the authentication-session map. (The PBKDF2 of a Basic credential is the separate trigger of issue #7785.)
     put("POST /api/v1/login", Dispatch.NEVER);
+    // Entry's lifecycle delivery: reads its body and commits state, audit and receipt in one transaction
+    put("POST /api/v1/entry/lifecycle", Dispatch.ALWAYS);
     put("GET /api/v1/sessions", Dispatch.NEVER);
     // Revokes the token on every peer of a cluster, a synchronous RPC bounded by the proxy connect timeout (issue #9849).
     put("POST /api/v1/logout", Dispatch.ALWAYS);

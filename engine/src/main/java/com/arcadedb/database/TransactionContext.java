@@ -158,6 +158,11 @@ public class TransactionContext implements Transaction {
   // RID no longer exists, so the identity is reset to provisional (null) letting the same in-memory object be cleanly
   // re-inserted in a later transaction instead of being treated as an update of a missing record (issue #4562).
   private final List<Record>                         newRecords            = new ArrayList<>();
+  // Native record versioning (RecordVersioning): the one transaction-time stamp every versioned write of this transaction
+  // carries (0 until the first one asks), and per record the history entry already written for it, or the record itself
+  // when this transaction created it. A record whose entry lost its identity to a statement rollback is captured again.
+  private       long                                 versionStamp;
+  private       Map<RID, Record>                     versionedRecords;
   private final TransactionIndexContext              indexChanges;
   // #7931/#7933: what an index hands over so this transaction's CONCLUSION can be applied to the non-transactional
   // state its replay touched. The replay runs inside commit1stPhase BEFORE the page versions are validated, so a
@@ -2295,6 +2300,7 @@ public class TransactionContext implements Transaction {
     // a counter this PR is about to put in front of operators should report merges that actually happened. Deliberate
     // - before the move the increment ran first and a failed compress still counted.
     database.getPageManager().incrementEdgeAppendMerges();
+    recordMergeByFile(pageId.getFileId());
     return rebased;
   }
 
@@ -2895,7 +2901,9 @@ public class TransactionContext implements Transaction {
       final byte[] baseBody = insertedHere ? null : buffer.baseBodyOf(slot);
       if (!bucket.rebaseRecordOnPage(committed, slot, finalBody, baseBody, buffer.kindOf(slot)))
         throw new ConcurrentModificationException(
-            "Slot rebase not possible on page " + pageId + " slot " + slot + " (concurrent change to the same record). Please retry the operation");
+            "Slot rebase not possible on page " + pageId + " slot " + slot + (insertedHere ?
+                " (the slot of the inserted record was taken by a concurrent commit)" :
+                " (concurrent change to the same record)") + ". Please retry the operation");
     }
 
     // #5608: MUST stay here, in the method that produces the rebased page. A shrinking update or a delete replayed
@@ -2907,7 +2915,14 @@ public class TransactionContext implements Transaction {
     // Counted AFTER the compression, for the reason given at the end of rebaseEdgeAppends: only a merge that really
     // produced a committable page belongs in the statistic operators watch.
     database.getPageManager().incrementTxPageSlotMerges();
+    recordMergeByFile(pageId.getFileId());
     return committed;
+  }
+
+  /** The merge absorbed a conflict counted on this file by the page manager (see PageConflictStats). */
+  private void recordMergeByFile(final int fileId) {
+    if (database.getEmbedded() instanceof LocalDatabase local)
+      local.getPageConflictStats().recordMerged(local, fileId);
   }
 
   @Override
@@ -4079,6 +4094,25 @@ public class TransactionContext implements Transaction {
     return unidirectionalEdgeChanges;
   }
 
+  public long getVersionStamp() {
+    return versionStamp;
+  }
+
+  public void setVersionStamp(final long versionStamp) {
+    this.versionStamp = versionStamp;
+  }
+
+  /** The history entry (or created record) this transaction already wrote for {@code rid}, or null. */
+  public Record getVersionedRecord(final RID rid) {
+    return versionedRecords == null ? null : versionedRecords.get(rid);
+  }
+
+  public void setVersionedRecord(final RID rid, final Record handledBy) {
+    if (versionedRecords == null)
+      versionedRecords = new HashMap<>();
+    versionedRecords.put(rid, handledBy);
+  }
+
   public void reset() {
     // The statement ends with the transaction it runs in (a script's own COMMIT, a batch boundary): nothing is left to take back
     if (statement != null) {
@@ -4089,6 +4123,8 @@ public class TransactionContext implements Transaction {
     unidirectionalEdgeTargets = null;
     unidirectionalScanEpoch = -1L;
     scannedBuckets = null;
+    versionStamp = 0L;
+    versionedRecords = null;
     indexesReconciled = null;
     bucketFirstWriteSequences = null;
     lastNotedBucket = -1;
@@ -4680,6 +4716,14 @@ public class TransactionContext implements Transaction {
    */
   public boolean isDeletedInTransaction(final RID rid) {
     return deletedRecordsInTx.contains(rid);
+  }
+
+  /**
+   * Whether this transaction has deleted any record, i.e. whether {@link #isDeletedInTransaction(RID)} can answer anything but
+   * false. One size read, for a caller that would otherwise probe the set once per record.
+   */
+  public boolean hasDeletedRecords() {
+    return !deletedRecordsInTx.isEmpty();
   }
 
   /**

@@ -1,0 +1,106 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.function.geo;
+
+import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.function.StatelessFunction;
+import com.arcadedb.query.sql.executor.CommandContext;
+
+import java.util.Map;
+
+/**
+ * point.withinBBox(point, lowerLeft, upperRight) - checks if a point is within a bounding box.
+ * All 3 arguments are maps with x/y or longitude/latitude, or WKT points (WGS-84).
+ */
+public class PointWithinBBoxFunction implements StatelessFunction {
+  @Override
+  public String getName() {
+    return "point.withinBBox";
+  }
+
+  @Override
+  public int getMinArgs() {
+    return 3;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 3;
+  }
+
+  @Override
+  public Object execute(final Object[] args, final CommandContext context) {
+    checkArity(args);
+    // a WKT point, what a GEOSPATIAL index holds, is the WGS-84 point it describes
+    final Object p = CypherPointFunction.wgs84PointOf(args[0]);
+    final Object ll = CypherPointFunction.wgs84PointOf(args[1]);
+    final Object ur = CypherPointFunction.wgs84PointOf(args[2]);
+    if (p == null || ll == null || ur == null)
+      return null;
+    final boolean pointGeo = isGeographic(p);
+    final boolean lowerLeftGeo = isGeographic(ll);
+    final boolean upperRightGeo = isGeographic(ur);
+    if (pointGeo != lowerLeftGeo || lowerLeftGeo != upperRightGeo)
+      return null;
+    final double[] point = extractCoordinates(p);
+    final double[] lowerLeft = extractCoordinates(ll);
+    final double[] upperRight = extractCoordinates(ur);
+    final boolean longitudeInRange;
+    if (lowerLeftGeo && lowerLeft[0] > upperRight[0])
+      // Crossmeridian bbox: lowerLeft.longitude > upperRight.longitude means the box wraps around ±180
+      longitudeInRange = point[0] >= lowerLeft[0] || point[0] <= upperRight[0];
+    else
+      longitudeInRange = lowerLeft[0] <= point[0] && point[0] <= upperRight[0];
+    return longitudeInRange && lowerLeft[1] <= point[1] && point[1] <= upperRight[1];
+  }
+
+  private double[] extractCoordinates(final Object value) {
+    if (value instanceof Map<?, ?> map) {
+      // A geographic point reads longitude/latitude first, any other x/y first; each falls back to the other pair, so a map
+      // that names its crs but carries only one of the two pairs still answers
+      final boolean geographic = isGeographic(map);
+      double[] coordinates = geographic ? pair(map, "longitude", "latitude") : pair(map, "x", "y");
+      if (coordinates == null)
+        coordinates = geographic ? pair(map, "x", "y") : pair(map, "longitude", "latitude");
+      if (coordinates != null)
+        return coordinates;
+      throw new CommandExecutionException("Point must have x/y or longitude/latitude properties");
+    }
+    throw new CommandExecutionException("point.withinBBox() arguments must be point values (maps with x/y or longitude/latitude)");
+  }
+
+  private static double[] pair(final Map<?, ?> map, final String first, final String second) {
+    return map.get(first) instanceof Number a && map.get(second) instanceof Number b ?
+        new double[] { a.doubleValue(), b.doubleValue() } :
+        null;
+  }
+
+  private boolean isGeographic(final Object value) {
+    if (!(value instanceof Map<?, ?> map))
+      return false;
+    final Object crs = map.get("crs");
+    if (crs instanceof String s) {
+      if (CypherPointFunction.isGeographicCrs(s))
+        return true;
+      if (CypherPointFunction.isCartesianCrs(s))
+        return false;
+    }
+    return map.containsKey("longitude") && map.containsKey("latitude") && !map.containsKey("x");
+  }
+}

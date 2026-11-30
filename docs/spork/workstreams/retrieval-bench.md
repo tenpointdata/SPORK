@@ -204,35 +204,9 @@ Knobs: `root`, `results`, `queries` (default the nine queries both harness versi
 `cpuPrewarm` (true), `cpuSeed`, `cpuJvmAlloc`, `cpuRun` (default the UTC start time), `engineLabel` (default `arcadedb`; it
 names the output files, so give every leg its own label: `A-upstream-1`, `B-main-1`, `A-upstream-2`, `B-main-2`).
 
-Never run a leg while the gated latency runner (`target/gated/gated-ab.sh` in the SPORK main worktree, which runs stages in
-this worktree too) is alive; the driver checks (`pgrep -f gated-ab.sh`) and refuses with exit code 3. The two cannot share
-the machine:
-
-- the runner leaves every process whose command line matches `retrievalBench` or `retrieval-bench` out of its foreign-CPU
-  sum, and every cpucost JVM matches, so the runner cannot see cpucost's CPU: its quiet gate and watchdog would start or
-  continue latency stages beside a leg and still record the window as quiet;
-- a leg opens the same 5M dataset as the runner's stages: whichever opens second fails on ArcadeDB's lock
-  (`LockException`), burning a gated attempt (3 per stage);
-- the driver's default `RETRIEVAL_BENCH_REBUILD=1` runs `mvn -o -pl benchmarks -am compile`, which rewrites the
-  `target/classes` the runner's JMH forks load lazily: always pass `RETRIEVAL_BENCH_REBUILD=0` (the worktree is built);
-- a 12 GB heap plus 8 GB of pages takes about 14 to 20 GB, which can push free+inactive memory below the runner's 48 GB gate
-  or its 16 GB kill threshold, so it kills and retries its own stage.
-
-If the two must overlap, `RETRIEVAL_BENCH_OVERLAP_RUNNER=1` lets the driver go on, but only with an explicit
-`-Darcadedb.retrievalBench.root` pointing at a private clone of the dataset
-(`cp -c -R target/retrieval-bench/5000000 target/retrieval-bench/5000000-cpucost`), so the database locks never collide; it
-then never rebuilds, and it warns that the runner cannot see its CPU. The gated results of that window are contaminated all
-the same: prefer waiting.
-
-This harness has no `LSM_IVF_VECTOR` variant: `ivf=true` is refused. The SPORK main harness carries the same class plus the
-IVF queries, so the upstream legs of an A/B are, from this worktree (12 GB heap, 8 GB of it page cache: the 6.5 GB dataset
-at 5M fits), alternating with the SPORK main legs (A, B, A, B), one leg at a time, each with its own label, and only once
-the gated runner has exited:
-
-```bash
-# leg 1; leg 3 is the same with engineLabel=A-upstream-2
-RETRIEVAL_BENCH_REBUILD=0 RETRIEVAL_BENCH_HEAP=12g benchmarks/bin/retrieval-bench.sh cpucost -Darcadedb.maxPageRAM=8192 -Darcadedb.retrievalBench.engineLabel=A-upstream-1
-```
+Do not run this benchmark alongside a gated latency measurement: it competes for CPU and can invalidate that measurement.
+Use a separate dataset root for concurrent runs to avoid database locks. This version refuses `ivf=true`; it measures the
+nine common queries against the standard dataset.
 
 Cold runs: a JMH fork is a fresh JVM with an empty ArcadeDB page cache and an unloaded vector graph. The OS file cache is
 not dropped by the harness (macOS needs `sudo purge`, Linux `echo 3 > /proc/sys/vm/drop_caches`); run that first for a
@@ -754,3 +728,130 @@ differenced around the call), so a stop-the-world pause in a long CI run does no
 the bound IS the assertion and loosening it deletes the test. With these baselines in place and the 3.0 headroom the gate passes 9 of 9 in 34.5 s (72 s with the Maven build, the gate
 dataset reused), and the placeholder run before it (headroom 1,000,000, used to capture the numbers) passed in 58 s with the
 gate dataset generated.
+
+## OrientDB 3.2.24 baseline (1M records, 2026-11-03)
+
+Recon's upstream corpus lives in OrientDB today, so stock ArcadeDB is not the only baseline that matters. `benchmarks-orientdb/`
+loads the same dataset into OrientDB 3.2.24 (embedded, plocal) and runs the same nine queries in OrientDB SQL. It is not in
+the root reactor: OrientDB 3.2 ships Lucene 7.7.3, the engine ships Lucene 10, under the same package names. It compiles
+`ReconDomain`, `ZipfSampler`, `LatencyStats` and `BenchProps` from `benchmarks/` so both generators and both parameter
+samplers make the same random draws in the same order.
+
+### Equivalence
+
+- **Data:** at 1M records (seed 42) both loaders produce 1,200,000 identifiers, 3,899,323 edges and the same `tsMin`/`tsMax`.
+- **Answers:** on the same 50 parameter sets per query, row totals match exactly for 8 of 9 queries. `geoRadius14d` differs
+  by under 2% (24,187 vs 24,292 rows at 1M): OrientDB's `ST_DWithin` measures in planar degrees, `geo.dWithin` on the sphere.
+- **Model, in OrientDB's favour where there was a choice:** lightweight edges (`useLightweightEdges` + `newEdge`; the
+  `newLightweightEdge` API alone links nothing), the style vector as packed `BINARY`, `OPoint` locations with a Lucene
+  `SPATIAL` index, Lucene `FULLTEXT` on `text`, default `UNIQUE` / `NOTUNIQUE` indexes. Both engines got a 4 GB page cache,
+  a 16 GB heap and ZGC.
+- **No equivalent:** OrientDB 3.2 has no vector index, so `vectorKnn20` is an exact scan of `Record.styleVec` with a top-20
+  heap. `hydrate200` uses `SELECT FROM :rids`, which OrientDB plans as direct record loads.
+
+### Fixed workload (1 thread, warm, same 50 parameter sets per query, 10 for kNN, best of 3 runs per set; ms)
+
+Each engine in its own fresh JVM, run back to back between 09:13 and 09:22 at load average 7 to 21. A second ArcadeDB pass
+(09:23 to 09:27) moved the same engine's medians by up to 2x, so only gaps well beyond 2x are findings. Fast queries run
+JIT-cold in this method, so their absolute times read high; the JMH runs below agree on their ordering.
+
+| query | OrientDB median | stock median | OrientDB / stock | OrientDB p90 | stock p90 |
+|---|---:|---:|---:|---:|---:|
+| identLookup | 0.120 | 0.080 | 1.5x | 0.196 | 0.095 |
+| hydrate200 | 0.094 | 0.106 | 0.9x | 0.102 | 0.125 |
+| feed24h | 0.172 | 0.145 | 1.2x | 0.203 | 0.179 |
+| pivot1Hop | 0.639 | 0.164 | 3.9x | 5.51 | 1.07 |
+| pivot2Hop | 12.34 | 0.722 | 17x | 330 | 14.9 |
+| structured | 39.35 | 88.16 | **0.45x** | 603 | 224 |
+| geoRadius14d | 46.83 | 14.48 | 3.2x | 413 | 21.9 |
+| fulltextTop20 | 267.5 | 12.50 | 21x | 840 | 44.9 |
+| vectorKnn20 | 343.9 | 0.439 | 783x | 354 | 0.472 |
+
+- **structured** is the one query OrientDB wins at the median (2.2x), and loses in the tail (p90 2.7x worse, mean 169 vs
+  104 ms). Both engines read `(age, tsPosted)` and test `state` and `services` per record; neither has an index that fits.
+- **geoRadius14d:** OrientDB's plan reads `Record.tsPosted` and filters both spatial predicates per record; the Lucene spatial
+  index is never used (`EXPLAIN` in `orientdb-bench.sh parity`).
+- **fulltextTop20:** OrientDB's `SEARCH_INDEX` is index-backed, but `ORDER BY $score` loads every match before the limit.
+
+### JMH warm runs (SampleTime, random parameters, 2 alternating rounds per engine)
+
+Agree with the fixed workload on every query except `structured`, whose OrientDB medians (1,256 ms in round 1, 49 ms in
+round 2, from 11 samples) say only that the method cannot resolve it. At 8 threads stock ArcadeDB kept 2x to 3.6x more
+throughput than OrientDB on `identLookup`, `hydrate200` and `feed24h`, where single-threaded they are within noise.
+
+### SPORK workstream builds on the same mix
+
+Each workstream's compiled engine (main at 08:29 before the index-locks merge; partial-text, graph-adjacency, index-locks
+with its stale `RWLockContext` recompiled, page-cache) ran the unchanged harness on an APFS clone of the stock dataset.
+
+- **partial-text (BM25 top-k scorer):** `fulltextTop20` 12.5 to 4.2 ms median, p90 44.9 to 13.1 ms: about 3x over stock,
+  64x over OrientDB. The only workstream change beyond noise on this mix.
+- **graph-adjacency, index-locks, page-cache, merged main:** within run-to-run noise of stock on every query. They target hub
+  edge counts, 32-thread lock contention and cold disk reads, which a warm, 1-thread, in-RAM run does not create.
+  Page-cache's warm `hydrate200` measured slower than stock, as its workstream doc already reports.
+- A JMH comparison first showed graph-adjacency 2x on `pivot2Hop` and 1.7x on `geoRadius14d`; stock had run at load 52 and
+  the workstream builds at 15 to 24, and the gain did not repeat in the fixed workload. Treat any SPORK-vs-stock JMH number
+  taken in a different load window the same way.
+
+### Reproduce
+
+```
+benchmarks/bin/retrieval-bench.sh generate -Darcadedb.retrievalBench.records=1000000
+benchmarks-orientdb/bin/orientdb-bench.sh generate -Darcadedb.retrievalBench.records=1000000
+benchmarks-orientdb/bin/orientdb-bench.sh parity -Darcadedb.retrievalBench.records=1000000
+benchmarks-orientdb/bin/orientdb-bench.sh warm -Darcadedb.retrievalBench.records=1000000 -Darcadedb.retrievalBench.threads=1,8
+```
+
+The fixed-workload driver used here is a pair of single-file programs (same seed 12345, 50 draws, best of 3) outside the
+repository; moving it into the two modules as a `fixed` mode is the next harness change, together with the 5M run and a
+cold-cache run on the NVMe nodes.
+
+### 5M records, `fixed` mode (2026-11-03, 11:06 to 11:51, load average 13 to 15)
+
+Branch `claude/fixed-workload` (87caf5ae4) adds the `fixed` stage to both drivers. Settings: seed 12345, 50 parameter sets
+per query (`vectorKnn20:10`), 20 s warm-up on other parameters, best of 3 timed passes, 4 GB page cache each. Both datasets
+hold 6,000,000 identifiers and 19,494,466 edges; row totals match on all 9 queries. The datasets (6.5 GB ArcadeDB, 11 GB
+OrientDB) exceed the page cache, so pages come from the OS file cache. One pass per engine: treat gaps under 2x as noise.
+
+| query | OrientDB median | stock median | OrientDB / stock | OrientDB p90 | stock p90 | partial-text median |
+|---|---:|---:|---:|---:|---:|---:|
+| identLookup | 0.037 | 0.057 | 0.6x | 0.047 | 0.067 | 0.052 |
+| hydrate200 | 0.123 | 0.159 | 0.8x | 0.155 | 0.167 | 0.073 |
+| feed24h | 0.133 | 0.171 | 0.8x | 0.136 | 0.187 | 0.109 |
+| pivot1Hop | 0.257 | 0.335 | 0.8x (mean 2.4x) | 3.24 | 2.94 | 0.257 |
+| pivot2Hop | 16.2 | 1.31 | 12x | 503 | 38.7 | 1.42 |
+| structured | 230 | 610 | **0.38x** (mean 1.8x) | 6,172 | 2,077 | 582 |
+| geoRadius14d | 58.6 | 18.1 | 3.2x | 496 | 35.5 | 13.0 |
+| fulltextTop20 | 1,815 | 128 | 14x | 6,498 | 438 | **20.0** |
+| vectorKnn20 | 6,577 | 0.659 | ~10,000x | 7,431 | 0.708 | 0.553 |
+
+- With the warm-up in place, OrientDB is at par or slightly ahead on the short reads (lookup, hydrate, feed, the 1-hop
+  median): the 1M table's ArcadeDB lead there was partly JIT-cold timing.
+- The large gaps hold or grow with scale: full-text 14x (91x with the partial-text top-k scorer, which is 6.4x over stock at
+  5M against 3x at 1M), 2-hop pivot 12x, vector kNN about 10,000x, geo 3.2x at the median and 14x at p90.
+- Structured search: OrientDB 2.7x faster at the median, ArcadeDB 1.8x better mean and 3x better p90. Same plan shape on
+  both (a services or age index, then per-record filters); the top SPORK planner target in the mix.
+- Current main (f24b2d065, index-locks merged) is within noise of stock on every query.
+
+**Addendum, 12:16 to 12:30: main at 7dc7ff312** (partial-text, page-cache, projection and graph-adjacency merged), and an
+isolated rerun of the cache-sensitive queries. In the full run, `pivot1Hop`, `pivot2Hop` and `hydrate200` sit between
+`structured`, `geoRadius14d` and `fulltextTop20`, which evict their pages, so their medians move 2x to 6x with cache state
+(main's full-run `pivot1Hop` read 0.86 ms; isolated, 0.09 to 0.13 ms, the same as stock). Rerun with
+`-Darcadedb.retrievalBench.queries=pivot1Hop,pivot2Hop,hydrate200` (OrientDB once; stock and main twice each, alternating):
+
+| query | OrientDB median | stock median | main median | OrientDB / main | OrientDB mean | main mean |
+|---|---:|---:|---:|---:|---:|---:|
+| pivot1Hop | 0.118 | 0.110 | 0.112 | 1.1x | 3.95 | 1.41 |
+| pivot2Hop | 7.61 | 0.952 | 0.827 | 9.2x | 131 | 15.2 |
+| hydrate200 | 0.064 | 0.114 | 0.138 | **0.46x** | 0.065 | 0.139 |
+
+Main's full run, the other six queries (ms, median): identLookup 0.058, feed24h 0.148, structured 691, geoRadius14d 15.6,
+fulltextTop20 22.3 (81x OrientDB), vectorKnn20 0.508. Within noise of stock except full-text, where the merged top-k scorer
+holds the 5.7x gain.
+
+- **hydrate200: OrientDB is about 2x faster in isolation.** OrientDB plans `SELECT FROM :rids` as direct loads; ArcadeDB runs
+  `@rid IN :rids`. 20% of Recon's reads, and the dossier hydrates up to 7,500: worth a profile against `lookupByRIDs`.
+- **Traffic-weighted** (means, weighted by the 0.1 shares: 1-hop pivot 35%, hydrate 20%, structured 15%, feed 10%, 2-hop 5%,
+  full-text 5%, geo 2%, kNN 1%): an average read costs 150 ms on main, 163 ms on stock, 506 ms on OrientDB. **98% of main's
+  weighted time is `structured`**: 691 ms median at 5M against the P4 target of 5 ms (2.4), from the non-cost-based plan that
+  opens `services BY ITEM` for common services. The P4 path is the largest single read-speed item left for Recon.

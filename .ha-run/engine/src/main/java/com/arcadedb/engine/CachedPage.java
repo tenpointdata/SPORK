@@ -1,0 +1,232 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.engine;
+
+import com.arcadedb.database.Binary;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.utility.CoarseClock;
+
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.Objects;
+import java.util.logging.Level;
+
+/**
+ * Contains the page content to be shared across threads.
+ *
+ * @author Luca Garulli (l.garulli@arcadedata.com)
+ */
+public class CachedPage {
+  private final PageId pageId;
+  private final Binary content;
+  private final int    size;
+  private       int    version;
+  private       long   lastAccessed = System.currentTimeMillis();
+  // #10654: built on first use, and it captures the version and the content size then. That holds because a cached page never
+  // changes them after it is published: loadMetadata() runs in PageManager.loadPage BEFORE the page enters the read cache, and the
+  // CachedPage(page, false) constructor, which shares the MutablePage's Binary instead of copying it, is used only by the
+  // synchronous flush, after which that page is never modified. A new writer of either breaks the shared view.
+  private volatile ImmutablePage sharedView;
+  // The bulk scan that loaded this page into the cache, until any other reader touches it (issue #11011). A plain field: a
+  // stale read only delays a promotion or lets the eviction take the page a little earlier, both harmless
+  private          PageManager.BulkScan loadedByBulkScan;
+  // SPORK M1: the CLOCK reference bit. Set by every access that finds the page cached, cleared by the evictor's hand when it
+  // passes: a page the hand finds clear was not touched for a whole lap and is evicted. A plain field, written only when it
+  // changes, for the same reason lastAccessed is: threads reading the same page must not fight over its cache line
+  private          boolean              referenced = true;
+  // SPORK M1: the priority byte. A pinned page (page 0 of every file: the HASH directory start, the LSM and Dictionary header
+  // pages, and whatever a loader pins through PageManager.pinPage) is passed over by the evictor's hand while the pinned pages
+  // together stay under their share of the cache. Page 0 is pinned by construction, in both constructors, because a page
+  // reaches the cache by two roads (a read, and a commit's publication) and both must agree
+  private          boolean              pinned;
+
+  public CachedPage(final MutablePage page, final boolean copyBuffer) {
+    this.pageId = page.pageId;
+    if (copyBuffer && page.isPublished())
+      // #8492: a committed transaction's page is final (MutablePage.markPublished), so sharing its array is safe and
+      // saves copying the whole page - 64KB for a bucket page, 256KB for an index page - on every commit. The Binary
+      // is still a new one: a Binary carries a read position, and the flush thread moves the page's own while it
+      // writes it out.
+      this.content = new Binary(page.content.getContent(), page.content.size());
+    else if (copyBuffer) {
+      // Deep copy: duplicate the full backing array so the cached copy is completely independent
+      // from the original MutablePage. Binary.copy() only creates a new ByteBuffer view over the
+      // SAME array, which is not safe when the original page is still written after it is published, as the index
+      // compaction does with the page it keeps filling.
+      final byte[] srcArray = page.content.getContent();
+      final byte[] copied = Arrays.copyOf(srcArray, srcArray.length);
+      this.content = new Binary(copied, page.content.size());
+    } else {
+      this.content = page.content;
+    }
+    this.size = page.size;
+    this.version = page.version;
+    this.pinned = pageId.getPageNumber() == 0;
+  }
+
+  public CachedPage(final PageManager pageManager, final PageId pageId, final int size) {
+    this.pageId = pageId;
+    this.content = new Binary(size).setAutoResizable(false);
+    this.size = size;
+    this.pinned = pageId.getPageNumber() == 0;
+  }
+
+  public void loadMetadata() {
+    assert sharedView == null : "metadata of " + pageId + " reloaded after its shared view captured it (#10654)";
+    version = content.getInt(BasePage.PAGE_VERSION_OFFSET);
+    int contentSize = content.getInt(BasePage.PAGE_CONTENTSIZE_OFFSET);
+    if (contentSize < 0 || contentSize > size) {
+      // Corrupted page metadata - clamp to physical page size and log a warning
+      LogManager.instance().log(this, Level.WARNING,
+          "Page %s has invalid content size %d (physical size %d), clamping to physical size", pageId, contentSize, size);
+      contentSize = size;
+    }
+    content.size(contentSize);
+  }
+
+  public ImmutablePage useAsImmutable() {
+    return new ImmutablePage(pageId, size, content.getContent(), version, content.size());
+  }
+
+  /**
+   * The one view of this page every thread shares, built on first use and kept (#10654): the same bytes, version and content
+   * size as {@link #useAsImmutable()}, for a reader that reads at absolute positions. See {@link SharedImmutablePage} for what it
+   * answers that a per-call view does not. Two threads that race on the first use may each build one, and both are correct:
+   * the field is volatile, so a view is never seen before its fields are.
+   */
+  public ImmutablePage getSharedImmutableView() {
+    ImmutablePage view = sharedView;
+    if (view == null) {
+      view = new SharedImmutablePage(pageId, size, content.getContent(), version, content.size());
+      sharedView = view;
+    }
+    return view;
+  }
+
+  /** The shared view if one was built, without building it. For tests. */
+  ImmutablePage peekSharedImmutableView() {
+    return sharedView;
+  }
+
+  /**
+   * The byte {@code readByte(index)} answers on a view of this page ({@link #useAsImmutable()}), without building the view.
+   * It reads the backing array, which a view wraps whole, so it neither depends on nor moves the position of the shared buffer
+   * and is safe from many threads at once. For a reader that reads single values at absolute positions (#10654).
+   * <p>
+   * There is no bounds check beyond the array's own {@link ArrayIndexOutOfBoundsException}. The one caller, the bloom filter
+   * probe, catches every failure and answers "might contain" (TRUE), so an index out of range never hides a key.
+   */
+  public byte readByte(final int index) {
+    return content.getContent()[BasePage.PAGE_HEADER_SIZE + index];
+  }
+
+  public MutablePage useAsMutable() {
+    final byte[] array = this.content.getByteBuffer().array();
+    // COPY THE CONTENT, SO CHANGES DOES NOT AFFECT IMMUTABLE COPY
+    return new MutablePage(pageId, size, Arrays.copyOf(array, array.length), version, content.size());
+  }
+
+  public long getLastAccessed() {
+    return lastAccessed;
+  }
+
+  /** The bulk scan that loaded this page and is its only reader so far, or null. */
+  PageManager.BulkScan getLoadedByBulkScan() {
+    return loadedByBulkScan;
+  }
+
+  void setLoadedByBulkScan(final PageManager.BulkScan scan) {
+    this.loadedByBulkScan = scan;
+  }
+
+  public void updateLastAccesses() {
+    // #8523: THE COARSE CLOCK, AND A WRITE ONLY WHEN IT TICKED: THIS RUNS ON EVERY PAGE ACCESS, AND THREADS READING THE SAME
+    // PAGE WOULD OTHERWISE FIGHT OVER ITS CACHE LINE EVERY TIME. THE EVICTION ORDERS PAGES BY IT, FOR WHICH 10MS IS PLENTY
+    final long now = CoarseClock.currentTimeMillis();
+    if (lastAccessed != now)
+      lastAccessed = now;
+    // THE CLOCK BIT, WRITTEN ONLY WHEN THE HAND CLEARED IT (SPORK M1)
+    if (!referenced)
+      referenced = true;
+  }
+
+  /** The CLOCK reference bit: whether the page was accessed since the evictor's hand last passed it. */
+  boolean isReferenced() {
+    return referenced;
+  }
+
+  /** Clears the CLOCK reference bit: the evictor's hand passed, and the page has one lap to be touched again. */
+  void clearReferenced() {
+    referenced = false;
+  }
+
+  /** Whether the evictor passes this page over while the pinned pages stay within their share of the cache. */
+  public boolean isPinned() {
+    return pinned;
+  }
+
+  void setPinned(final boolean pinned) {
+    this.pinned = pinned;
+  }
+
+  public PageId getPageId() {
+    return pageId;
+  }
+
+  public long getPhysicalSize() {
+    return size;
+  }
+
+  public ByteBuffer getByteBuffer() {
+    return content.getByteBuffer();
+  }
+
+  public int getVersion() {
+    return version;
+  }
+
+  @Override
+  public boolean equals(final Object o) {
+    if (this == o)
+      return true;
+    if (o == null || getClass() != o.getClass())
+      return false;
+
+    final CachedPage other = (CachedPage) o;
+
+    if (!Objects.equals(pageId, other.pageId))
+      return false;
+
+    return version == other.version;
+  }
+
+  @Override
+  public int hashCode() {
+    return pageId.hashCode();
+  }
+
+  @Override
+  public String toString() {
+//    final byte[] c = content.getByteBuffer().array();
+//    final Checksum crc32 = new CRC32();
+//    crc32.update(c, 0, c.length);
+//    return pageId.toString() + " v=" + version + " crc=" + crc32.getValue() + " records=" + content.getShort(8);
+    return pageId.toString() + " v=" + version;
+  }
+}

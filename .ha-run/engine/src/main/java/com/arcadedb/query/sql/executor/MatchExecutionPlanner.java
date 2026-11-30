@@ -1,0 +1,1350 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.sql.executor;
+
+import com.arcadedb.database.Database;
+import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.graph.GraphTraversalProvider;
+import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.sql.parser.AndBlock;
+import com.arcadedb.query.sql.parser.BaseExpression;
+import com.arcadedb.query.sql.parser.Bucket;
+import com.arcadedb.query.sql.parser.Expression;
+import com.arcadedb.query.sql.parser.FieldMatchPathItem;
+import com.arcadedb.query.sql.parser.FromClause;
+import com.arcadedb.query.sql.parser.FromItem;
+import com.arcadedb.query.sql.parser.GroupBy;
+import com.arcadedb.query.sql.parser.Identifier;
+import com.arcadedb.query.sql.parser.Limit;
+import com.arcadedb.query.sql.parser.MatchExpression;
+import com.arcadedb.query.sql.parser.MatchFilter;
+import com.arcadedb.query.sql.parser.MatchPathItem;
+import com.arcadedb.query.sql.parser.MatchStatement;
+import com.arcadedb.query.sql.parser.MultiMatchPathItem;
+import com.arcadedb.query.sql.parser.NestedProjection;
+import com.arcadedb.query.sql.parser.OrderBy;
+import com.arcadedb.query.sql.parser.OrderByItem;
+import com.arcadedb.query.sql.parser.Pattern;
+import com.arcadedb.query.sql.parser.Projection;
+import com.arcadedb.query.sql.parser.ProjectionItem;
+import com.arcadedb.query.sql.parser.Rid;
+import com.arcadedb.query.sql.parser.SelectStatement;
+import com.arcadedb.query.sql.parser.SimpleNode;
+import com.arcadedb.query.sql.parser.Skip;
+import com.arcadedb.query.sql.parser.Timeout;
+import com.arcadedb.query.sql.parser.Unwind;
+import com.arcadedb.query.sql.parser.WhereClause;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.utility.Pair;
+
+import java.util.*;
+import java.util.stream.Collectors;
+
+/**
+ * Created by luigidellaquila on 20/09/16.
+ */
+public class MatchExecutionPlanner {
+
+  static final String DEFAULT_ALIAS_PREFIX = "$ARCADEDB_DEFAULT_ALIAS_";
+
+  protected final List<MatchExpression>  matchExpressions;
+  protected final List<MatchExpression>  notMatchExpressions;
+  protected final List<Expression>       returnItems;
+  protected final List<Identifier>       returnAliases;
+  protected final List<NestedProjection> returnNestedProjections;
+  final           boolean                returnElements;
+  final           boolean                returnPaths;
+  final           boolean                returnPatterns;
+  final           boolean                returnPathElements;
+  final           boolean                returnDistinct;
+  protected final Skip                   skip;
+  private final   GroupBy                groupBy;
+  private final   OrderBy                orderBy;
+  private final   Unwind                 unwind;
+  protected final Limit                  limit;
+  protected final Timeout                timeout;
+  private final   MatchStatement         statement;
+
+  //post-parsing
+  private Pattern                  pattern;
+  private List<Pattern>            subPatterns;
+  private Map<String, WhereClause> aliasFilters;
+  private Map<String, String>      aliasTypes;
+  private Map<String, String>      aliasBuckets;
+  private Map<String, Rid>         aliasRids;
+  boolean foundOptional = false;
+  private static final long threshold = 100;
+
+  public MatchExecutionPlanner(final MatchStatement stm) {
+    this.statement = stm;
+    this.matchExpressions = stm.getMatchExpressions().stream().map(x -> x.copy()).collect(Collectors.toList());
+    this.notMatchExpressions = stm.getNotMatchExpressions().stream().map(x -> x.copy()).collect(Collectors.toList());
+    this.returnItems = stm.getReturnItems().stream().map(x -> x.copy()).collect(Collectors.toList());
+    this.returnAliases = stm.getReturnAliases().stream().map(x -> x == null ? null : x.copy()).collect(Collectors.toList());
+    this.returnNestedProjections = stm.getReturnNestedProjections().stream().map(x -> x == null ? null : x.copy())
+        .collect(Collectors.toList());
+    this.limit = stm.getLimit() == null ? null : stm.getLimit().copy();
+    this.skip = stm.getSkip() == null ? null : stm.getSkip().copy();
+    this.timeout = stm.getTimeout() == null ? null : stm.getTimeout().copy();
+
+    this.returnElements = stm.returnsElements();
+    this.returnPaths = stm.returnsPaths();
+    this.returnPatterns = stm.returnsPatterns();
+    this.returnPathElements = stm.returnsPathElements();
+    this.returnDistinct = stm.isReturnDistinct();
+    this.groupBy = stm.getGroupBy() == null ? null : stm.getGroupBy().copy();
+    this.orderBy = stm.getOrderBy() == null ? null : stm.getOrderBy().copy();
+    this.unwind = stm.getUnwind() == null ? null : stm.getUnwind().copy();
+  }
+
+  public InternalExecutionPlan createExecutionPlan(final CommandContext context) {
+
+    checkOrderByRecordAttributes();
+    buildPatterns(context);
+    splitDisjointPatterns(context);
+
+    final SelectExecutionPlan result = new SelectExecutionPlan(context,  limit != null ? limit.getValue(context):0);
+    final Map<String, Long> estimatedRootEntries = estimateRootEntries(aliasTypes, aliasBuckets, aliasRids, aliasFilters, context);
+    // A NODE WHOSE where: READS ANOTHER ALIAS THROUGH $matched CANNOT BE PREFETCHED: THE PREFETCH RUNS BEFORE ANY ALIAS IS
+    // BOUND, SO THE PREDICATE WOULD BE FALSE FOR EVERY CANDIDATE AND THE STATEMENT WOULD SILENTLY ANSWER NOTHING (ISSUE #7434)
+    // AN UNKNOWN ESTIMATE (AN INDEXED FUNCTION LIKE SEARCH_INDEX THAT CANNOT COUNT ITS RESULT) IS NOT A SMALL ONE: PREFETCHING IT
+    // DRAINED THE WHOLE RESULT INTO A LIST BEFORE THE PATTERN STARTED, WHATEVER THE LIMIT (ISSUE #9908). IT IS STREAMED INSTEAD
+    // A NODE REACHED THROUGH A while: OR maxDepth: ITEM IS NOT PREFETCHED EITHER: THE RECURSIVE WALK IS RESTRICTED TO THE PREFETCHED
+    // CANDIDATES AT EVERY HOP, SO A PATH THROUGH A VERTEX THAT IS NOT ITSELF A CANDIDATE WAS CUT SHORT, AND A where: READING $depth
+    // HAS NO VALUE BEFORE ANY TRAVERSAL (ISSUE #10216)
+    final Set<String> recursiveTargets = recursiveTargetAliases();
+    final Set<String> aliasesToPrefetch = estimatedRootEntries.entrySet().stream()
+        .filter(x -> x.getValue() >= 0 && x.getValue() < threshold && matchedDependencies(aliasFilters.get(x.getKey())).isEmpty()
+            && !ridReadsMatched(x.getKey()) && !recursiveTargets.contains(x.getKey()))
+        .map(x -> x.getKey()).collect(Collectors.toSet());
+    if (estimatedRootEntries.containsValue(0L)) {
+      result.chain(new EmptyStep(context));
+      return result;
+    }
+
+    addPrefetchSteps(result, aliasesToPrefetch, context);
+
+    if (subPatterns.size() > 1) {
+      final CartesianProductStep step = new CartesianProductStep(context);
+      final List<Boolean> correlatedSubPatterns = orderSubPatternsByDependencies();
+      for (int i = 0; i < subPatterns.size(); i++) {
+        final Pattern subPattern = subPatterns.get(i);
+        final boolean correlated = correlatedSubPatterns.get(i);
+        final InternalExecutionPlan subPlan = createPlanForPattern(subPattern, context, estimatedRootEntries, aliasesToPrefetch,
+            correlated);
+        // A CORRELATED LEG IS PLANNED AGAIN FOR EVERY OUTER TUPLE: THE FETCH AND FILTER STEPS OF ITS ROOT SELECT DO NOT RESTART
+        // THE ALIASES IT READS ARE WHAT ITS ROWS ARE REMEMBERED BY (ISSUE #8443)
+        step.addSubPlan(subPlan,
+            correlated ? levelContext -> createPlanForPattern(subPattern, levelContext, estimatedRootEntries, aliasesToPrefetch, true) : null,
+            correlated ? outerAliasesRead(subPattern) : null, statement);
+      }
+      result.chain(step);
+    } else {
+      final InternalExecutionPlan plan = createPlanForPattern(pattern, context, estimatedRootEntries, aliasesToPrefetch, false);
+      for (final ExecutionStep step : plan.getSteps()) {
+        result.chain((ExecutionStepInternal) step);
+      }
+    }
+
+    manageNotPatterns(result, pattern, notMatchExpressions, context);
+
+    if (foundOptional) {
+      result.chain(new RemoveEmptyOptionalsStep(context));
+    }
+
+    result.chain(new MatchBindMatchedStep(context));
+
+    if (returnElements || returnPaths || returnPatterns || returnPathElements) {
+      addReturnStep(result, context);
+
+      if (this.returnDistinct) {
+        result.chain(new DistinctExecutionStep(context));
+      }
+      if (groupBy != null) {
+        throw new CommandExecutionException(
+            "Cannot execute GROUP BY in MATCH query with RETURN $elements, $pathElements, $patterns or $paths");
+      }
+
+      if (this.orderBy != null) {
+        result.chain(new OrderByStep(orderBy, context, -1));
+      }
+
+      if (this.unwind != null) {
+        result.chain(new UnwindStep(unwind, context));
+      }
+
+      if (this.skip != null && skip.getValue(context) >= 0) {
+        result.chain(new SkipExecutionStep(skip, context));
+      }
+      if (this.limit != null && limit.getValue(context) >= 0) {
+        result.chain(new LimitExecutionStep(limit, context));
+      }
+    } else {
+      final QueryPlanningInfo info = new QueryPlanningInfo();
+      final List<ProjectionItem> items = new ArrayList<>();
+      for (int i = 0; i < this.returnItems.size(); i++) {
+        final ProjectionItem item = new ProjectionItem(returnItems.get(i), this.returnAliases.get(i),
+            returnNestedProjections.get(i));
+        items.add(item);
+      }
+      info.projection = new Projection(items, returnDistinct);
+
+      info.projection = SelectExecutionPlanner.translateDistinct(info.projection);
+      info.distinct = info.projection != null && info.projection.isDistinct();
+      if (info.projection != null) {
+        info.projection.setDistinct(false);
+      }
+
+      info.groupBy = this.groupBy;
+      info.orderBy = this.orderBy;
+      info.unwind = this.unwind;
+      info.skip = this.skip;
+      info.limit = this.limit;
+
+      SelectExecutionPlanner.optimizeQuery(info, context);
+      SelectExecutionPlanner.handleProjectionsBlock(result, info, context);
+    }
+
+    handleTimeout(result, context);
+
+    return result;
+
+  }
+
+  /**
+   * Refuses an {@code ORDER BY} on a bare record attribute ({@code ORDER BY @rid}, {@code @type}, ...) when the rows it would
+   * sort are not records (issue #9911). A {@code RETURN} of projections, {@code $paths} or {@code $patterns} builds new rows
+   * out of the matched aliases, with no identity or type of their own, so every sort key was null and the stable sort silently
+   * kept the pattern order: a keyset pagination built on it walked an order the engine never produced. Picking one of the
+   * aliases for the attribute would be a guess, so the statement is refused with the two forms that do mean something.
+   * {@code $elements} and {@code $pathElements} return the records themselves, and so does a {@code RETURN expand(...)}.
+   */
+  private void checkOrderByRecordAttributes() {
+    if (orderBy == null || orderBy.getItems() == null || returnElements || returnPathElements)
+      return;
+    if (!returnPaths && !returnPatterns && returnItems.size() == 1 && returnItems.getFirst().isExpand())
+      return;
+
+    for (final OrderByItem item : orderBy.getItems()) {
+      final String attribute = item.getRecordAttr();
+      if (attribute == null || isReturnedColumn(attribute))
+        continue;
+      throw new CommandExecutionException("ORDER BY " + attribute
+          + " has no meaning on the rows of this MATCH: its RETURN builds new rows out of the matched aliases, which have no "
+          + attribute + " of their own. Order by <alias>." + attribute + " or by a column of the RETURN instead, for example "
+          + "RETURN a." + attribute + " AS key ... ORDER BY key");
+    }
+  }
+
+  /** Whether the RETURN projects a column with this exact name, which an ORDER BY of the same name reads first. */
+  private boolean isReturnedColumn(final String name) {
+    if (returnPaths || returnPatterns)
+      return false;
+    for (final Identifier alias : returnAliases)
+      if (alias != null && name.equals(alias.getStringValue()))
+        return true;
+    return false;
+  }
+
+  /**
+   * Chains the statement's own {@code TIMEOUT} clause, last so that it wraps everything the statement does.
+   * <p>
+   * MATCH accepted no such clause until issue #6304: the grammar had one for SELECT and UPDATE only, so bounding
+   * one expensive MATCH meant changing {@code arcadedb.command.timeout} database-wide. The field itself already
+   * existed on the shared statement base class, and {@code MatchStatement} was already setting it for the
+   * profiled read timeout - which nothing then read.
+   */
+  private void handleTimeout(final SelectExecutionPlan result, final CommandContext context) {
+    final TimeoutStep step = StatementTimeouts.stepFor(timeout, context);
+    if (step != null)
+      result.chain(step);
+  }
+
+  private void manageNotPatterns(final SelectExecutionPlan result, final Pattern pattern,
+      final List<MatchExpression> notMatchExpressions, final CommandContext context) {
+    for (final MatchExpression exp : notMatchExpressions) {
+      if (pattern.aliasToNode.get(exp.getOrigin().getAlias()) == null) {
+        throw new CommandExecutionException("""
+            This kind of NOT expression is not supported (yet). \
+            The first alias in a NOT expression has to be present in the positive pattern""");
+      }
+
+      if (exp.getOrigin().getFilter() != null) {
+        throw new CommandExecutionException(
+            """
+                This kind of NOT expression is not supported (yet): \
+                WHERE condition on the initial alias""");
+        // TODO implement his
+      }
+
+      MatchFilter lastFilter = exp.getOrigin();
+      final List<AbstractExecutionStep> steps = new ArrayList<>();
+      for (final MatchPathItem item : exp.getItems()) {
+        if (item instanceof MultiMatchPathItem) {
+          throw new CommandExecutionException("This kind of NOT expression is not supported (yet): " + item);
+        }
+        final PatternEdge edge = new PatternEdge();
+        edge.item = item;
+        edge.out = new PatternNode();
+        edge.out.alias = lastFilter.getAlias();
+        edge.in = new PatternNode();
+        edge.in.alias = item.getFilter().getAlias();
+        final EdgeTraversal traversal = new EdgeTraversal(edge, true);
+        final MatchStep step = new MatchStep(context, traversal);
+        steps.add(step);
+        lastFilter = item.getFilter();
+      }
+      result.chain(new FilterNotMatchPatternStep(steps, context));
+    }
+  }
+
+  private void addReturnStep(final SelectExecutionPlan result, final CommandContext context) {
+    if (returnElements) {
+      result.chain(new ReturnMatchElementsStep(context));
+    } else if (returnPaths) {
+      result.chain(new ReturnMatchPathsStep(context));
+    } else if (returnPatterns) {
+      result.chain(new ReturnMatchPatternsStep(context));
+    } else if (returnPathElements) {
+      result.chain(new ReturnMatchPathElementsStep(context));
+    } else {
+      final Projection projection = new Projection();
+      projection.setItems(new ArrayList<>());
+      for (int i = 0; i < returnAliases.size(); i++) {
+        final ProjectionItem item = new ProjectionItem();
+        item.setExpression(returnItems.get(i));
+        item.setAlias(returnAliases.get(i));
+        item.setNestedProjection(returnNestedProjections.get(i));
+        projection.getItems().add(item);
+      }
+      result.chain(new ProjectionCalculationStep(projection, context));
+    }
+  }
+
+  /**
+   * @param correlated true when the pattern is a disjoint sub-pattern that reads, through {@code $matched}, an alias bound
+   *                   by another sub-pattern, so its root must extend the outer tuple the cartesian product runs it for
+   */
+  private InternalExecutionPlan createPlanForPattern(final Pattern pattern, final CommandContext context,
+      final Map<String, Long> estimatedRootEntries, final Set<String> prefetchedAliases, final boolean correlated) {
+    final SelectExecutionPlan plan = new SelectExecutionPlan(context,  limit != null ? limit.getValue(context):0);
+    final List<EdgeTraversal> sortedEdges = getTopologicalSortedSchedule(estimatedRootEntries, pattern,
+        context.getDatabase().getSchema());
+
+    boolean first = true;
+    if (!sortedEdges.isEmpty()) {
+      // Populate left context for all edges
+      for (final EdgeTraversal edge : sortedEdges) {
+        if (edge.edge.out.alias != null) {
+          edge.setLeftClass(aliasTypes.get(edge.edge.out.alias));
+          edge.setLeftCluster(aliasBuckets.get(edge.edge.out.alias));
+          edge.setLeftRid(aliasRids.get(edge.edge.out.alias));
+          edge.setLeftClass(aliasTypes.get(edge.edge.out.alias));
+          edge.setLeftFilter(aliasFilters.get(edge.edge.out.alias));
+        }
+      }
+
+      // Try to fuse consecutive simple hops into GAV fused steps
+      int i = 0;
+      while (i < sortedEdges.size()) {
+        final EdgeTraversal edge = sortedEdges.get(i);
+
+        if (first) {
+          addStepsFor(plan, edge, context, true, correlated);
+          first = false;
+          i++;
+          continue;
+        }
+
+        // Detect a chain of consecutive fusible edges
+        final List<EdgeTraversal> chain = collectFusibleChain(sortedEdges, i, context);
+        if (chain.size() >= 2) {
+          plan.chain(new MatchGAVFusedStep(context, chain, chain.get(0).gavProvider, hopTypes(chain), hopBuckets(chain)));
+          i += chain.size();
+        } else {
+          addStepsFor(plan, edge, context, false, correlated);
+          i++;
+        }
+      }
+    } else {
+      final PatternNode node = pattern.getAliasToNode().values().iterator().next();
+      if (prefetchedAliases.contains(node.alias)) {
+        //from prefetch
+        plan.chain(new MatchFirstStep(context, node, null, correlated));
+      } else {
+        //from actual execution plan
+        plan.chain(new MatchFirstStep(context, node, createRootPlan(node.alias, context), correlated));
+      }
+    }
+    return plan;
+  }
+
+  /**
+   * Collects a chain of consecutive edges starting at {@code startIdx} that can be fused
+   * into a single GAV CSR traversal. An edge is fusible if:
+   * <ul>
+   *   <li>It uses a simple out/in method (not outE/inE/bothE/field access)</li>
+   *   <li>It has no while condition or max depth</li>
+   *   <li>It is not optional</li>
+   *   <li>A GAV provider covers all required edge types</li>
+   * </ul>
+   */
+  private List<EdgeTraversal> collectFusibleChain(final List<EdgeTraversal> edges, final int startIdx,
+      final CommandContext context) {
+    final List<EdgeTraversal> chain = new ArrayList<>();
+    GraphTraversalProvider sharedProvider = null;
+    // The aliases the chain has bound so far, its start included: a hop that reaches one again closes a cycle the walk does not check
+    final Set<String> aliasesInChain = new HashSet<>();
+    String previousEndpoint = null;
+
+    for (int i = startIdx; i < edges.size(); i++) {
+      final EdgeTraversal et = edges.get(i);
+      if (!isFusibleEdge(et))
+        break;
+      final String startAlias = et.out ? et.edge.out.alias : et.edge.in.alias;
+      final String endpointAlias = endpointAlias(et);
+      // THE FUSED WALK IS ONE PATH, EACH HOP LEAVING FROM THE NODE THE HOP BEFORE IT ARRIVED AT. A SCHEDULE OF A PATTERN THAT
+      // BRANCHES (a->b, b->c, c->d IS SCHEDULED c->d THEN a->b, FROM b) HAS CONSECUTIVE HOPS THAT ARE NOT SUCH A PATH, AND WALKING
+      // THEM AS ONE BOUND THE NEIGHBOURS OF THE WRONG VERTEX (ISSUE #10435)
+      if (previousEndpoint != null && !startAlias.equals(previousEndpoint))
+        break;
+      if (!aliasesInChain.isEmpty() && aliasesInChain.contains(endpointAlias))
+        break;
+      // THE FUSED CSR WALK BINDS THE ALIASES IT REACHES WITHOUT EVALUATING THEIR where:, SO A FILTERED HOP STAYS ON THE
+      // REGULAR MatchStep, WHICH DOES (AND BINDS $matched FOR IT, ISSUE #7434). THE SAME GOES FOR A RID, WHICH IT DOES NOT
+      // COMPARE. THE TYPE AND THE BUCKET IT DOES: SEE MatchGAVFusedStep
+      if (aliasFilters.get(endpointAlias) != null || aliasRids.get(endpointAlias) != null)
+        break;
+
+      // Find provider for this edge's labels
+      final String[] edgeLabels = extractEdgeLabels(et);
+      final GraphTraversalProvider provider = edgeLabels.length == 0
+          ? GraphTraversalProviderRegistry.findProvider(context.getDatabase())
+          : GraphTraversalProviderRegistry.findProvider(context.getDatabase(), edgeLabels);
+      if (provider == null)
+        break;
+
+      if (sharedProvider == null)
+        sharedProvider = provider;
+      else if (sharedProvider != provider)
+        break; // Different providers, can't fuse
+
+      et.gavProvider = provider;
+      chain.add(et);
+      aliasesInChain.add(startAlias);
+      aliasesInChain.add(endpointAlias);
+      previousEndpoint = endpointAlias;
+    }
+
+    return chain;
+  }
+
+  /** The alias the traversal of {@code et} binds: the edge's in-side when walked forward, its out-side when walked backwards. */
+  private static String endpointAlias(final EdgeTraversal et) {
+    return et.out ? et.edge.in.alias : et.edge.out.alias;
+  }
+
+  /** Per hop of a fused chain, the type the pattern gives the node it reaches, null where it gives none. */
+  private String[] hopTypes(final List<EdgeTraversal> chain) {
+    final String[] types = new String[chain.size()];
+    for (int i = 0; i < types.length; i++)
+      types[i] = aliasTypes.get(endpointAlias(chain.get(i)));
+    return types;
+  }
+
+  /** Per hop of a fused chain, the bucket the pattern gives the node it reaches, null where it gives none. */
+  private String[] hopBuckets(final List<EdgeTraversal> chain) {
+    final String[] buckets = new String[chain.size()];
+    for (int i = 0; i < buckets.length; i++)
+      buckets[i] = aliasBuckets.get(endpointAlias(chain.get(i)));
+    return buckets;
+  }
+
+  /**
+   * Returns true if this edge traversal is a simple out/in hop that can be CSR-fused.
+   */
+  private static boolean isFusibleEdge(final EdgeTraversal et) {
+    if (et.edge.item instanceof MultiMatchPathItem)
+      return false;
+    if (et.edge.item instanceof FieldMatchPathItem)
+      return false;
+    if (et.edge.in.isOptionalNode())
+      return false;
+
+    final var filter = et.edge.item.getFilter();
+    if (filter != null) {
+      if (filter.getWhileCondition() != null)
+        return false;
+      if (filter.getMaxDepth() != null)
+        return false;
+    }
+
+    // Check that the method is a simple out/in (not outE/inE/bothE/outV/inV)
+    final String methodName = et.edge.item.getMethod().methodName.getStringValue().toLowerCase(Locale.ENGLISH);
+    return "out".equals(methodName) || "in".equals(methodName) || "both".equals(methodName);
+  }
+
+  /**
+   * Extracts edge type labels from a MATCH edge traversal's method parameters. Package-visible: also reused by
+   * {@link MatchEdgeTraverser}'s GAV expand-into fast path to pass the pattern's edge type(s) through to the
+   * provider instead of matching on any edge type (#6670).
+   */
+  static String[] extractEdgeLabels(final EdgeTraversal et) {
+    final var params = et.edge.item.getMethod().params;
+    if (params == null || params.isEmpty())
+      return new String[0];
+    final String[] labels = new String[params.size()];
+    for (int i = 0; i < params.size(); i++)
+      labels[i] = params.get(i).toString().replace("'", "").replace("\"", "").trim();
+    return labels;
+  }
+
+  /**
+   * Returns the {@link Vertex.DIRECTION} a GAV-accelerated traversal must query for a pattern edge's method
+   * (out/in/both), as seen from the vertex the traversal actually starts from - {@code forward} says whether
+   * that's the edge's syntactic out-side ({@code true}, e.g. {@link MatchEdgeTraverser}/a fused chain hop with
+   * {@code et.out}) or its in-side ({@code false}, e.g. {@link MatchReverseEdgeTraverser}/a hop with
+   * {@code !et.out}, which runs the method's reverse - the same out&harr;in flip
+   * {@link com.arcadedb.query.sql.parser.MethodCall#executeReverse} applies elsewhere). "both" has no opposite
+   * and stays as-is regardless of {@code forward}.
+   * <p>
+   * Returns {@code null} when the item has no single direction to ask a provider about (no method, or a method
+   * other than out/in/both) - the caller must then fall back to the slow, always-correct traversal instead.
+   * Package-visible: shared by {@link MatchEdgeTraverser}/{@link MatchReverseEdgeTraverser}'s single-hop
+   * expand-into fast path and {@link MatchGAVFusedStep}'s multi-hop fused DFS, both of which need the identical
+   * mapping (#6670).
+   */
+  static Vertex.DIRECTION directionFor(final MatchPathItem item, final boolean forward) {
+    if (item == null || item.getMethod() == null)
+      return null;
+    return switch (item.getMethod().methodName.getStringValue().toLowerCase(Locale.ENGLISH)) {
+      case "out" -> forward ? Vertex.DIRECTION.OUT : Vertex.DIRECTION.IN;
+      case "in" -> forward ? Vertex.DIRECTION.IN : Vertex.DIRECTION.OUT;
+      case "both" -> Vertex.DIRECTION.BOTH;
+      default -> null;
+    };
+  }
+
+  /**
+   * sort edges in the order they will be matched
+   */
+  private List<EdgeTraversal> getTopologicalSortedSchedule(final Map<String, Long> estimatedRootEntries, final Pattern pattern,
+      final Schema schema) {
+    final List<EdgeTraversal> resultingSchedule = new ArrayList<>();
+    final Map<String, Set<String>> remainingDependencies = getDependencies(pattern);
+    final Set<PatternNode> visitedNodes = new HashSet<>();
+    final Set<PatternEdge> visitedEdges = new HashSet<>();
+
+    // Sort the possible root vertices in order of estimated size, since we want to start with a small vertex set.
+    final List<Pair<Long, String>> rootWeights = new ArrayList<>();
+    // AN UNKNOWN ESTIMATE IS AN INDEXED FUNCTION: A BETTER ENTRY POINT THAN A SCAN OF A LARGE TYPE, BUT NOT BETTER THAN A RID OR A
+    // SET KNOWN TO BE SMALL. RANKED AS -1 IT BEAT EVEN THOSE (ISSUE #9908)
+    for (final Map.Entry<String, Long> root : estimatedRootEntries.entrySet()) {
+      rootWeights.add(new Pair<>(root.getValue() < 0 ? threshold : root.getValue(), root.getKey()));
+    }
+    rootWeights.sort(Comparator.comparing(Pair::getFirst));
+    preferRootsWalkingFromStoringSides(rootWeights, pattern, schema);
+
+    // Add the starting vertices, in the correct order, to an ordered set.
+    final Set<String> remainingStarts = new LinkedHashSet<>();
+    for (final Pair<Long, String> item : rootWeights) {
+      remainingStarts.add(item.getSecond());
+    }
+    // Add all the remaining aliases after all the suggested start points.
+    remainingStarts.addAll(pattern.aliasToNode.keySet());
+
+    final Set<String> rootCandidates = estimatedRootEntries.keySet();
+    while (resultingSchedule.size() < pattern.numOfEdges) {
+      // Start a new depth-first pass, adding all nodes with satisfied dependencies.
+      // 1. Find a starting vertex for the depth-first pass. A node that an edge walked only forward leads to waits for that
+      //    edge's source when the source can be a root itself: started from, the node would have to walk the edge backwards
+      //    (issue #10216). It is taken anyway when nothing else can start
+      PatternNode startingNode = null;
+      for (int pass = 0; pass < 2 && startingNode == null; pass++) {
+        final List<String> startsToRemove = new ArrayList<>();
+        for (final String currentAlias : remainingStarts) {
+          final PatternNode currentNode = pattern.aliasToNode.get(currentAlias);
+
+          if (currentNode == null) {
+            // THE ROOT ESTIMATES COVER EVERY ALIAS OF THE STATEMENT: ONE BOUND BY ANOTHER DISJOINT SUB-PATTERN IS NOT A START HERE
+            startsToRemove.add(currentAlias);
+          } else if (visitedNodes.contains(currentNode)) {
+            // If a previous traversal already visited this alias, remove it from further consideration.
+            startsToRemove.add(currentAlias);
+          } else if ((remainingDependencies.get(currentAlias) == null || remainingDependencies.get(currentAlias).isEmpty())
+              && (pass > 0 || !waitsForAForwardOnlySource(currentNode, visitedNodes, rootCandidates))) {
+            // If it hasn't been visited, and has all dependencies satisfied, visit it.
+            startsToRemove.add(currentAlias);
+            startingNode = currentNode;
+            break;
+          }
+        }
+        startsToRemove.forEach(remainingStarts::remove);
+      }
+
+      if (startingNode == null) {
+        // We didn't manage to find a valid root, and yet we haven't constructed a complete schedule.
+        // This means there must be a cycle in our dependency graph, or all dependency-free nodes are optional.
+        // Therefore, the query is invalid.
+        throw new CommandExecutionException("""
+            This query contains MATCH conditions that cannot be evaluated, \
+            like an undefined alias or a circular dependency on a $matched condition.""");
+      }
+
+      // 2. Having found a starting vertex, traverse its neighbors depth-first,
+      //    adding any non-visited ones with satisfied dependencies to our schedule.
+      updateScheduleStartingAt(startingNode, visitedNodes, visitedEdges, remainingDependencies, resultingSchedule, rootCandidates);
+    }
+
+    if (resultingSchedule.size() != pattern.numOfEdges) {
+      throw new AssertionError("Incorrect number of edges: " + resultingSchedule.size() + " vs " + pattern.numOfEdges);
+    }
+
+    return resultingSchedule;
+  }
+
+  /**
+   * Moves ahead, keeping their order by size, the roots from which every hop over an edge type declared unidirectional
+   * is walked from the vertex that stores it (issue #8625). Such a type writes no incoming side, so a hop walked from
+   * its target is answered by the query's {@link IncomingEdgeLookup}, which scans the whole type once; a root that
+   * reaches the whole pattern without it reads the adjacency lists the edges are stored in. Nothing moves when the
+   * pattern has no such hop, or when no root avoids it.
+   */
+  private static void preferRootsWalkingFromStoringSides(final List<Pair<Long, String>> rootWeights, final Pattern pattern,
+      final Schema schema) {
+    final Map<PatternEdge, PatternNode> storingSides = new HashMap<>();
+    for (final PatternNode node : pattern.aliasToNode.values())
+      for (final PatternEdge edge : node.out) {
+        final PatternNode storingSide = storingSide(edge, schema);
+        if (storingSide != null)
+          storingSides.put(edge, storingSide);
+      }
+    if (storingSides.isEmpty())
+      return;
+
+    final List<Pair<Long, String>> reaching = new ArrayList<>(rootWeights.size());
+    final List<Pair<Long, String>> others = new ArrayList<>(rootWeights.size());
+    for (final Pair<Long, String> root : rootWeights) {
+      final PatternNode node = pattern.aliasToNode.get(root.getSecond());
+      if (node != null && reachesAllFromStoringSides(node, pattern, storingSides))
+        reaching.add(root);
+      else
+        others.add(root);
+    }
+    if (reaching.isEmpty() || others.isEmpty())
+      return;
+    rootWeights.clear();
+    rootWeights.addAll(reaching);
+    rootWeights.addAll(others);
+  }
+
+  /**
+   * The pattern node a hop over an edge type declared unidirectional stores its edges on: the out-side of an
+   * {@code out()}/{@code outE()} hop, the in-side of an {@code in()}/{@code inE()} one. Null for a hop that is walked
+   * as cheaply from either end, or whose direction this cannot tell.
+   */
+  private static PatternNode storingSide(final PatternEdge edge, final Schema schema) {
+    if (edge.item instanceof MultiMatchPathItem || edge.item instanceof FieldMatchPathItem || edge.item.getMethod() == null)
+      return null;
+    final String methodName = edge.item.getMethod().methodName.getStringValue().toLowerCase(Locale.ENGLISH);
+    final boolean outward = "out".equals(methodName) || "oute".equals(methodName);
+    if (!outward && !"in".equals(methodName) && !"ine".equals(methodName))
+      return null;
+
+    // A label written as a parameter or an expression is not resolved here: its text names no type, so the hop is not
+    // seen as unidirectional and the roots keep their size order. Only the preference is lost, never an edge
+    final List<Expression> params = edge.item.getMethod().params;
+    final String[] labels = new String[params == null ? 0 : params.size()];
+    for (int i = 0; i < labels.length; i++)
+      labels[i] = params.get(i).toString().replace("'", "").replace("\"", "").trim();
+    if (!IncomingEdgeLookup.isAnyUnidirectional(schema, labels))
+      return null;
+    return outward ? edge.out : edge.in;
+  }
+
+  private static boolean reachesAllFromStoringSides(final PatternNode root, final Pattern pattern,
+      final Map<PatternEdge, PatternNode> storingSides) {
+    final Set<PatternNode> visited = new HashSet<>();
+    final ArrayDeque<PatternNode> queue = new ArrayDeque<>();
+    visited.add(root);
+    queue.add(root);
+    while (!queue.isEmpty()) {
+      final PatternNode current = queue.poll();
+      for (final PatternEdge edge : current.out) {
+        final PatternNode storingSide = storingSides.get(edge);
+        if ((storingSide == null || storingSide == current) && visited.add(edge.in))
+          queue.add(edge.in);
+      }
+      for (final PatternEdge edge : current.in) {
+        final PatternNode storingSide = storingSides.get(edge);
+        if ((storingSide == null || storingSide == current) && visited.add(edge.out))
+          queue.add(edge.out);
+      }
+    }
+    return visited.size() == pattern.aliasToNode.size();
+  }
+
+  /**
+   * Start a depth-first traversal from the starting node, adding all viable unscheduled edges and vertices.
+   *
+   * @param startNode             the node from which to start the depth-first traversal
+   * @param visitedNodes          set of nodes that are already visited (mutated in this function)
+   * @param visitedEdges          set of edges that are already visited and therefore don't need to be scheduled (mutated in this
+   *                              function)
+   * @param remainingDependencies dependency map including only the dependencies that haven't yet been satisfied (mutated in this
+   *                              function)
+   * @param resultingSchedule     the schedule being computed i.e. appended to (mutated in this function)
+   */
+  private void updateScheduleStartingAt(final PatternNode startNode, final Set<PatternNode> visitedNodes,
+      final Set<PatternEdge> visitedEdges, final Map<String, Set<String>> remainingDependencies,
+      final List<EdgeTraversal> resultingSchedule, final Set<String> rootCandidates) {
+    // Arcadedb requires the schedule to contain all edges present in the query, which is a stronger condition
+    // than simply visiting all nodes in the query. Consider the following example query:
+    //     MATCH {
+    //         class: A,
+    //         as: foo
+    //     }.in() {
+    //         as: bar
+    //     }, {
+    //         class: B,
+    //         as: bar
+    //     }.out() {
+    //         as: foo
+    //     } RETURN $matches
+    // The schedule for the above query must have two edges, even though there are only two nodes and they can both
+    // be visited with the traversal of a single edge.
+    //
+    // To satisfy it, we obey the following for each non-optional node:
+    // - ignore edges to neighboring nodes which have unsatisfied dependencies;
+    // - for visited neighboring nodes, add their edge if it wasn't already present in the schedule, but do not
+    //   recurse into the neighboring node;
+    // - for unvisited neighboring nodes with satisfied dependencies, add their edge and recurse into them.
+    visitedNodes.add(startNode);
+    for (final Set<String> dependencies : remainingDependencies.values()) {
+      dependencies.remove(startNode.alias);
+    }
+
+    final Map<PatternEdge, Boolean> edges = new LinkedHashMap<>();
+    for (final PatternEdge outEdge : startNode.out) {
+      edges.put(outEdge, true);
+    }
+    for (final PatternEdge inEdge : startNode.in) {
+      edges.put(inEdge, false);
+    }
+
+    for (final Map.Entry<PatternEdge, Boolean> edgeData : edges.entrySet()) {
+      final PatternEdge edge = edgeData.getKey();
+      final boolean isOutbound = edgeData.getValue();
+      final PatternNode neighboringNode = isOutbound ? edge.in : edge.out;
+
+      if (!remainingDependencies.get(neighboringNode.alias).isEmpty()) {
+        // Unsatisfied dependencies, ignore this neighboring node.
+        continue;
+      }
+
+      if (visitedNodes.contains(neighboringNode)) {
+        if (!visitedEdges.contains(edge)) {
+          // If we are executing in this block, we are in the following situation:
+          // - the startNode has not been visited yet;
+          // - it has a neighboringNode that has already been visited;
+          // - the edge between the startNode and the neighboringNode has not been scheduled yet.
+          //
+          // The isOutbound value shows us whether the edge is outbound from the point of view of the startNode.
+          // However, if there are edges to the startNode, we must visit the startNode from an already-visited
+          // neighbor, to preserve the validity of the traversal. Therefore, we negate the value of isOutbound
+          // to ensure that the edge is always scheduled in the direction from the already-visited neighbor
+          // toward the startNode. Notably, this is also the case when evaluating "optional" nodes -- we always
+          // visit the optional node from its non-optional and already-visited neighbor.
+          //
+          // The only exception to the above is when we have edges with "while" conditions. We are not allowed
+          // to flip their directionality, so we leave them as-is: walked from their source (edge.out), whichever of the
+          // two ends the startNode is. isOutbound is relative to the startNode, so it walked such an edge backwards
+          // whenever the startNode was its target (issue #10216).
+          final boolean traversalDirection;
+          if (startNode.optional || edge.item.isBidirectional()) {
+            traversalDirection = !isOutbound;
+          } else {
+            traversalDirection = true;
+          }
+
+          visitedEdges.add(edge);
+          resultingSchedule.add(new EdgeTraversal(edge, traversalDirection));
+        }
+      } else if (!startNode.optional) {
+        // If the neighboring node wasn't visited, we don't expand the optional node into it, hence the above check.
+        // Instead, we'll allow the neighboring node to add the edge we failed to visit, via the above block.
+        if (!isOutbound && walksOnlyForward(edge) && rootCandidates.contains(neighboringNode.alias))
+          // The same for an edge that is walked only forward and whose source can be a root: the source starts later, finds
+          // this node visited and adds the edge in its own direction (issue #10216)
+          continue;
+        if (visitedEdges.contains(edge)) {
+          // Should never happen.
+          throw new AssertionError("The edge was visited, but the neighboring vertex was not: " + edge + " " + neighboringNode);
+        }
+
+        visitedEdges.add(edge);
+        resultingSchedule.add(new EdgeTraversal(edge, isOutbound));
+        updateScheduleStartingAt(neighboringNode, visitedNodes, visitedEdges, remainingDependencies, resultingSchedule,
+            rootCandidates);
+      }
+    }
+  }
+
+  /**
+   * The aliases reached through a {@code while:} or {@code maxDepth:} item. The recursive walk evaluates their {@code where:} at
+   * every depth and restricts every hop to the candidates of a prefetch, so they are never prefetched (issue #10216).
+   */
+  private Set<String> recursiveTargetAliases() {
+    final Set<String> aliases = new HashSet<>();
+    for (final PatternNode node : pattern.aliasToNode.values())
+      for (final PatternEdge edge : node.out) {
+        final MatchFilter filter = edge.item.getFilter();
+        if (filter != null && (filter.getWhileCondition() != null || filter.getMaxDepth() != null))
+          aliases.add(edge.in.alias);
+      }
+    return aliases;
+  }
+
+  /**
+   * Whether walking {@code edge} backwards, from its target, could answer something else than walking it forward (issue
+   * #10216). A {@code while:} is evaluated on the vertices the walk expands from, which a backward walk takes from the other
+   * end of each path, unless it reads nothing but {@code $depth}, counted the same from either end. And a {@code where:} of
+   * the target that reads {@code $depth} would be applied to the target as the root of the walk, where no traversal has given
+   * {@code $depth} a value.
+   */
+  private boolean walksOnlyForward(final PatternEdge edge) {
+    final MatchFilter filter = edge.item.getFilter();
+    if (filter == null)
+      return false;
+    if (filter.getWhileCondition() != null && !readsOnlyDepth(filter.getWhileCondition()))
+      return true;
+    return (filter.getWhileCondition() != null || filter.getMaxDepth() != null) && readsDepth(aliasFilters.get(edge.in.alias));
+  }
+
+  /**
+   * Whether {@code node} should not start a depth-first pass yet: an edge walked only forward leads to it from a source that is
+   * not visited and can be a root, so starting from the source walks that edge forward.
+   */
+  private boolean waitsForAForwardOnlySource(final PatternNode node, final Set<PatternNode> visitedNodes,
+      final Set<String> rootCandidates) {
+    for (final PatternEdge edge : node.in)
+      if (!visitedNodes.contains(edge.out) && rootCandidates.contains(edge.out.alias) && walksOnlyForward(edge))
+        return true;
+    return false;
+  }
+
+  /** Whether {@code root} reads {@code $depth}, the depth a recursive MATCH walk has reached. */
+  private static boolean readsDepth(final Object root) {
+    // ANY USE OF $depth COUNTS HERE, ALSO ONE FOLLOWED BY A MODIFIER ($depth.asInteger())
+    return root != null && !SqlAstInspector.allNodesMatch(root, node -> !isDepthIdentifier(node));
+  }
+
+  /**
+   * Whether {@code root} reads no record and no variable but {@code $depth}: every identifier it holds is {@code $depth}.
+   * Conservative: a function call, a property or any other variable answers false.
+   */
+  private static boolean readsOnlyDepth(final Object root) {
+    return SqlAstInspector.allNodesMatch(root, node -> !(node instanceof BaseExpression expression) || expression.identifier == null
+        || isDepthRead(node));
+  }
+
+  /** A bare {@code $depth}, with no modifier: the only read {@link #readsOnlyDepth} accepts. */
+  private static boolean isDepthRead(final SimpleNode node) {
+    return isDepthIdentifier(node) && ((BaseExpression) node).modifier == null;
+  }
+
+  /** An expression rooted at {@code $depth}, whatever modifier follows it. */
+  private static boolean isDepthIdentifier(final SimpleNode node) {
+    return node instanceof BaseExpression expression && expression.identifier != null
+        && "$depth".equalsIgnoreCase(expression.identifier.toString());
+  }
+
+  /**
+   * Calculate the set of dependency aliases for each alias in the pattern.
+   *
+   * @param pattern
+   *
+   * @return map of alias to the set of aliases it depends on
+   */
+  private Map<String, Set<String>> getDependencies(final Pattern pattern) {
+    final Map<String, Set<String>> result = new HashMap<>();
+
+    for (final PatternNode node : pattern.aliasToNode.values()) {
+      final Set<String> currentDependencies = new HashSet<>();
+
+      for (final String dependency : aliasesRead(node.alias)) {
+        // AN ALIAS BOUND BY ANOTHER DISJOINT SUB-PATTERN IS SATISFIED BY THE ORDER THE CARTESIAN PRODUCT RUNS THE SUB-PLANS IN
+        // (SEE orderSubPatternsByDependencies()), NOT BY THIS SCHEDULE. AN ALIAS NO PATTERN BINDS STAYS, SO THAT THE SCHEDULE
+        // STILL REPORTS IT AS UNDEFINED
+        final boolean boundByAnotherSubPattern = !pattern.aliasToNode.containsKey(dependency)
+            && this.pattern.aliasToNode.containsKey(dependency);
+        if (!boundByAnotherSubPattern)
+          currentDependencies.add(dependency);
+      }
+
+      result.put(node.alias, currentDependencies);
+    }
+
+    return result;
+  }
+
+  /**
+   * The aliases a node reads through {@code $matched}, in its {@code where:} or in its {@code rid:}: a RID can be an expression
+   * over another alias, and is then known only once that alias is bound, so the node cannot be a root before it (issue #9912).
+   */
+  private List<String> aliasesRead(final String alias) {
+    final Rid rid = aliasRids.get(alias);
+    final List<String> fromFilter = matchedDependencies(aliasFilters.get(alias));
+    if (rid == null)
+      return fromFilter;
+    final Set<String> aliases = new LinkedHashSet<>(fromFilter);
+    collectMatchedAliases(rid, aliases);
+    return aliases.isEmpty() ? Collections.emptyList() : new ArrayList<>(aliases);
+  }
+
+  /** Whether the node's {@code rid:} is an expression that reads {@code $matched}, so it is known only once other aliases are bound. */
+  private boolean ridReadsMatched(final String alias) {
+    final Rid rid = aliasRids.get(alias);
+    return rid != null && collectMatchedAliases(rid, new HashSet<>()) > 0;
+  }
+
+  /**
+   * The aliases a node's {@code where:} reads through {@code $matched}, or an empty list when it reads none.
+   */
+  private static List<String> matchedDependencies(final WhereClause filter) {
+    if (filter == null || filter.getBaseExpression() == null)
+      return Collections.emptyList();
+    final List<String> involvedAliases = filter.getBaseExpression().getMatchPatternInvolvedAliases();
+    // getMatchPatternInvolvedAliases() DOES NOT SEE A $matched INSIDE A NESTED STATEMENT (A SUBQUERY OF AN IN), SO THE WHOLE TREE
+    // IS WALKED TOO: A NODE THAT READS AN ALIAS ONLY THERE MUST NOT BE PREFETCHED OR PLANNED AS INDEPENDENT OF IT
+    // A BARE $matched (NO ALIAS SUFFIX) IS STILL NOT ATTRIBUTED TO ANY ALIAS, AS IN outerAliasesRead()
+    final Set<String> aliases = new LinkedHashSet<>();
+    if (involvedAliases != null)
+      aliases.addAll(involvedAliases);
+    collectMatchedAliases(filter, aliases);
+    return aliases.isEmpty() ? Collections.emptyList() : new ArrayList<>(aliases);
+  }
+
+  /**
+   * The aliases bound outside {@code subPattern} that its nodes read through {@code $matched}, or null when that cannot
+   * be told. It can be told only when every {@code $matched} in the MATCH expressions is written
+   * {@code $matched.<alias>...}, the one form {@link #matchedDependencies} sees: a bare {@code $matched}, passed to a
+   * function or indexed, may read any alias, so a level reading it has to be given the whole outer tuple.
+   */
+  private String[] outerAliasesRead(final Pattern subPattern) {
+    if (!SqlAstInspector.allNodesMatch(matchExpressions, MatchExecutionPlanner::isAliasQualifiedMatchedRead))
+      return null;
+    // A while: IS NOT IN aliasFilters, SO AN ALIAS IT READS WOULD BE MISSING FROM THE SET BELOW: GIVE THE LEVEL THE WHOLE TUPLE
+    if (!SqlAstInspector.allNodesMatch(matchExpressions, MatchExecutionPlanner::hasNoMatchedInWhile))
+      return null;
+
+    // matchedDependencies() DOES NOT SEE A $matched INSIDE A FUNCTION ARGUMENT OR A NESTED STATEMENT, SO THE ALIASES ARE COLLECTED
+    // BY WALKING EVERY NODE OF THE FILTERS. IF THE FILTERS DO NOT ACCOUNT FOR EVERY $matched OF THE MATCH EXPRESSIONS, ONE SITS
+    // SOMEWHERE ELSE (A PATH ITEM, ...) AND THE LEVEL HAS TO BE GIVEN THE WHOLE TUPLE
+    final Set<String> all = new TreeSet<>();
+    final int total = collectMatchedAliases(matchExpressions, all);
+    int inFilters = 0;
+    for (final WhereClause filter : aliasFilters.values())
+      inFilters += collectMatchedAliases(filter, new TreeSet<>());
+    if (total != inFilters)
+      return null;
+
+    final Set<String> aliases = new TreeSet<>();
+    for (final PatternNode node : subPattern.aliasToNode.values())
+      collectMatchedAliases(aliasFilters.get(node.alias), aliases);
+    aliases.removeAll(subPattern.aliasToNode.keySet());
+    return aliases.toArray(new String[0]);
+  }
+
+  /** Adds the alias of every {@code $matched.<alias>} under {@code root} to {@code aliases}; returns how many there were. */
+  private static int collectMatchedAliases(final Object root, final Set<String> aliases) {
+    final int[] count = { 0 };
+    SqlAstInspector.allNodesMatch(root, node -> {
+      if (node instanceof BaseExpression expression && expression.identifier != null
+          && "$matched".equalsIgnoreCase(expression.identifier.toString())) {
+        count[0]++;
+        if (expression.modifier != null && expression.modifier.suffix != null && expression.modifier.suffix.identifier != null)
+          aliases.add(expression.modifier.suffix.identifier.toString());
+      }
+      return true;
+    });
+    return count[0];
+  }
+
+  private static boolean hasNoMatchedInWhile(final SimpleNode node) {
+    if (node instanceof MatchFilter filter && filter.getWhileCondition() != null)
+      return SqlAstInspector.allNodesMatch(filter.getWhileCondition(),
+          n -> !(n instanceof BaseExpression expression && expression.identifier != null
+              && "$matched".equalsIgnoreCase(expression.identifier.toString())));
+    return true;
+  }
+
+  private static boolean isAliasQualifiedMatchedRead(final SimpleNode node) {
+    if (node instanceof BaseExpression expression && expression.identifier != null
+        && "$matched".equalsIgnoreCase(expression.identifier.toString()))
+      return expression.modifier != null && expression.modifier.suffix != null && expression.modifier.suffix.identifier != null;
+    return true;
+  }
+
+  /**
+   * Orders the disjoint sub-patterns so that one whose {@code where:} reads, through {@code $matched}, an alias bound by
+   * another sub-pattern runs after it. The cartesian product then re-runs such a sub-plan for every tuple of the ones
+   * before it, with {@code $matched} bound to that tuple, which turns the comma-pattern into a correlated nested loop
+   * (issue #7434). Sub-patterns without cross dependencies keep their original relative order.
+   *
+   * @return for each sub-pattern, in its reordered position, whether it depends on another sub-pattern and so must run
+   * correlated
+   */
+  private List<Boolean> orderSubPatternsByDependencies() {
+    final Map<String, Integer> owner = new HashMap<>();
+    for (int i = 0; i < subPatterns.size(); i++)
+      for (final String alias : subPatterns.get(i).aliasToNode.keySet())
+        owner.put(alias, i);
+
+    final List<Set<Integer>> dependencies = new ArrayList<>(subPatterns.size());
+    for (int i = 0; i < subPatterns.size(); i++) {
+      final Set<Integer> current = new HashSet<>();
+      for (final PatternNode node : subPatterns.get(i).aliasToNode.values())
+        for (final String dependency : aliasesRead(node.alias)) {
+          final Integer dependencyOwner = owner.get(dependency);
+          if (dependencyOwner != null && dependencyOwner != i)
+            current.add(dependencyOwner);
+        }
+      dependencies.add(current);
+    }
+
+    // KAHN'S ALGORITHM, TAKING THE FIRST READY SUB-PATTERN IN ORIGINAL ORDER SO INDEPENDENT ONES KEEP THEIR PLACE
+    final List<Pattern> ordered = new ArrayList<>(subPatterns.size());
+    final List<Boolean> correlated = new ArrayList<>(subPatterns.size());
+    final Set<Integer> scheduled = new HashSet<>();
+    while (ordered.size() < subPatterns.size()) {
+      int next = -1;
+      for (int i = 0; i < subPatterns.size() && next < 0; i++)
+        if (!scheduled.contains(i) && scheduled.containsAll(dependencies.get(i)))
+          next = i;
+
+      if (next < 0)
+        throw new CommandExecutionException("""
+            This query contains MATCH conditions that cannot be evaluated, \
+            like an undefined alias or a circular dependency on a $matched condition.""");
+
+      scheduled.add(next);
+      ordered.add(subPatterns.get(next));
+      correlated.add(!dependencies.get(next).isEmpty());
+    }
+    subPatterns = ordered;
+    return correlated;
+  }
+
+  private void splitDisjointPatterns(final CommandContext context) {
+    if (this.subPatterns != null) {
+      return;
+    }
+
+    this.subPatterns = pattern.getDisjointPatterns();
+  }
+
+  private void addStepsFor(final SelectExecutionPlan plan, final EdgeTraversal edge, final CommandContext context,
+      final boolean first, final boolean correlated) {
+    if (first) {
+      final PatternNode patternNode = edge.out ? edge.edge.out : edge.edge.in;
+      final BasicCommandContext subContxt = new BasicCommandContext();
+      subContxt.setParentWithoutOverridingChild(context);
+      plan.chain(new MatchFirstStep(context, patternNode, createRootPlan(patternNode.alias, subContxt), correlated));
+    }
+    if (edge.edge.in.isOptionalNode()) {
+      foundOptional = true;
+      plan.chain(new OptionalMatchStep(context, edge));
+    } else {
+      plan.chain(new MatchStep(context, edge));
+    }
+  }
+
+  private void addPrefetchSteps(final SelectExecutionPlan result, final Set<String> aliasesToPrefetch,
+      final CommandContext context) {
+    for (final String alias : aliasesToPrefetch)
+      result.chain(new MatchPrefetchStep(context, createRootPlan(alias, context), alias));
+  }
+
+  /**
+   * The plan that binds a pattern node from the database rather than from a traversal: the node is prefetched, or it is the
+   * root of a single-node pattern, or the root of an edge pattern. One builder for the three, so they cannot disagree on what
+   * a node with several of {@code rid:}, {@code type:} and {@code bucket:} means (issue #9912): the prefetch and the
+   * single-node root used to fetch by RID and drop the type, the edge root to scan the type and drop the RID.
+   * <p>
+   * A {@code rid:} is the cheapest access there is, so it is the fetch; the {@code type:} (polymorphic, like a plain
+   * {@code type:}) and the {@code bucket:} stay as filters on the record it answers, so a RID of another type or bucket
+   * answers no rows. Without a RID the type is the fetch, so its indexes serve the {@code where:}, and the bucket is a filter
+   * on it. The checks run on the record rather than at planning time because the RID can be a parameter or an
+   * expression, resolved per execution of a cached plan.
+   */
+  private InternalExecutionPlan createRootPlan(final String alias, final CommandContext context) {
+    final String typeName = aliasTypes.get(alias);
+    final String bucketName = aliasBuckets.get(alias);
+    final Rid rid = aliasRids.get(alias);
+    final WhereClause filter = aliasFilters.get(alias);
+
+    final FromItem fromItem = new FromItem();
+    if (rid != null)
+      fromItem.setRids(List.of(rid));
+    else if (typeName != null)
+      fromItem.setIdentifier(new Identifier(typeName));
+    else if (bucketName != null)
+      fromItem.setBucket(new Bucket(bucketName));
+    final FromClause from = new FromClause();
+    from.setItem(fromItem);
+
+    final SelectStatement select = new SelectStatement();
+    select.setTarget(from);
+    select.setWhereClause(filter == null ? null : filter.copy());
+
+    final InternalExecutionPlan plan = select.createExecutionPlan(context);
+    final boolean checkType = rid != null && typeName != null;
+    final boolean checkBucket = bucketName != null && (rid != null || typeName != null);
+    if (checkType || checkBucket) {
+      // SelectExecutionPlanner ALWAYS ANSWERS A SelectExecutionPlan. THE CHECKS MUST NEVER BE SKIPPED SILENTLY: A PLAN THEY CANNOT
+      // BE CHAINED TO WOULD ANSWER RECORDS OF ANY TYPE OR BUCKET. THEY ARE CHAINED LAST, WHICH IS RIGHT ONLY BECAUSE THE SELECT ABOVE
+      // IS A BARE FETCH + WHERE: GIVE IT A PROJECTION, AN ORDER BY OR A LIMIT AND THESE CHECKS MUST MOVE INTO ITS WHERE INSTEAD
+      if (!(plan instanceof SelectExecutionPlan selectPlan))
+        throw new CommandExecutionException(
+            "Cannot apply the type/bucket constraints of MATCH alias '" + alias + "' to a " + plan.getClass().getSimpleName());
+      if (checkType)
+        selectPlan.chain(new FilterByTypeStep(new Identifier(typeName), context));
+      if (checkBucket)
+        selectPlan.chain(new FilterByClustersStep(Set.of(bucketName), context));
+    }
+    return plan;
+  }
+
+  private void buildPatterns(final CommandContext context) {
+    if (this.pattern != null) {
+      return;
+    }
+    assignDefaultAliases(this.matchExpressions);
+    pattern = new Pattern();
+    for (final MatchExpression expr : this.matchExpressions) {
+      pattern.addExpression(expr.copy());
+    }
+
+    final Map<String, WhereClause> aliasFilters = new LinkedHashMap<>();
+    final Map<String, String> aliasUserTypes = new LinkedHashMap<>();
+    final Map<String, String> aliasClusters = new LinkedHashMap<>();
+    final Map<String, Rid> aliasRids = new LinkedHashMap<>();
+    for (final MatchExpression expr : this.matchExpressions) {
+      addAliases(expr, aliasFilters, aliasUserTypes, aliasClusters, aliasRids, context);
+    }
+
+    this.aliasFilters = aliasFilters;
+    this.aliasTypes = aliasUserTypes;
+    this.aliasBuckets = aliasClusters;
+    this.aliasRids = aliasRids;
+
+    rebindFilters(aliasFilters);
+  }
+
+  private void rebindFilters(final Map<String, WhereClause> aliasFilters) {
+    for (final MatchExpression expression : matchExpressions) {
+      WhereClause newFilter = aliasFilters.get(expression.getOrigin().getAlias());
+      expression.getOrigin().setFilter(newFilter);
+
+      for (final MatchPathItem item : expression.getItems()) {
+        newFilter = aliasFilters.get(item.getFilter().getAlias());
+        item.getFilter().setFilter(newFilter);
+      }
+    }
+  }
+
+  private void addAliases(final MatchExpression expr, final Map<String, WhereClause> aliasFilters,
+      final Map<String, String> aliasUserTypes, final Map<String, String> aliasClusters, final Map<String, Rid> aliasRids,
+      final CommandContext context) {
+    addAliases(expr.getOrigin(), aliasFilters, aliasUserTypes, aliasClusters, aliasRids, context);
+    for (final MatchPathItem item : expr.getItems()) {
+      if (item.getFilter() != null) {
+        addAliases(item.getFilter(), aliasFilters, aliasUserTypes, aliasClusters, aliasRids, context);
+      }
+    }
+  }
+
+  private void addAliases(final MatchFilter matchFilter, final Map<String, WhereClause> aliasFilters,
+      final Map<String, String> aliasUserTypes, final Map<String, String> aliasClusters, final Map<String, Rid> aliasRids,
+      final CommandContext context) {
+    final String alias = matchFilter.getAlias();
+    final WhereClause filter = matchFilter.getFilter();
+    if (alias != null) {
+      if (filter != null && filter.getBaseExpression() != null) {
+        WhereClause previousFilter = aliasFilters.get(alias);
+        if (previousFilter == null) {
+          previousFilter = new WhereClause();
+          previousFilter.setBaseExpression(new AndBlock());
+          aliasFilters.put(alias, previousFilter);
+        }
+        final AndBlock filterBlock = (AndBlock) previousFilter.getBaseExpression();
+        if (filter.getBaseExpression() != null) {
+          filterBlock.getSubBlocks().add(filter.getBaseExpression());
+        }
+      }
+
+      final String typez = matchFilter.getTypeName(context);
+      if (typez != null) {
+        final String previousClass = aliasUserTypes.get(alias);
+        if (previousClass == null) {
+          aliasUserTypes.put(alias, typez);
+        } else {
+          final String lower = getLowerSubclass(context.getDatabase(), typez, previousClass);
+          if (lower == null) {
+            throw new CommandExecutionException(
+                "classes defined for alias " + alias + " (" + typez + ", " + previousClass + ") are not in the same hierarchy");
+          }
+          aliasUserTypes.put(alias, lower);
+        }
+      }
+
+      final String bucketName = matchFilter.getBucketName(context);
+      if (bucketName != null) {
+        final String previousCluster = aliasClusters.get(alias);
+        if (previousCluster == null) {
+          aliasClusters.put(alias, bucketName);
+        } else if (!previousCluster.equalsIgnoreCase(bucketName)) {
+          throw new CommandExecutionException(
+              "Invalid expression for alias " + alias + " cannot be of both buckets " + previousCluster + " and " + bucketName);
+        }
+      }
+
+      final Rid rid = matchFilter.getRid(context);
+      if (rid != null) {
+        final Rid previousRid = aliasRids.get(alias);
+        if (previousRid == null) {
+          aliasRids.put(alias, rid);
+        } else if (!previousRid.equals(rid)) {
+          throw new CommandExecutionException(
+              "Invalid expression for alias " + alias + " cannot be of both RIDs " + previousRid + " and " + rid);
+        }
+      }
+    }
+  }
+
+  private String getLowerSubclass(final Database db, final String className1, final String className2) {
+    final Schema schema = db.getSchema();
+    final DocumentType class1 = schema.getType(className1);
+    final DocumentType class2 = schema.getType(className2);
+    if (class1.equals(class2)) {
+      return class1.getName();
+    }
+    return null;
+  }
+
+  /**
+   * assigns default aliases to pattern nodes that do not have an explicit alias
+   *
+   * @param matchExpressions
+   */
+  private void assignDefaultAliases(final List<MatchExpression> matchExpressions) {
+    int counter = 0;
+    for (final MatchExpression expression : matchExpressions) {
+      if (expression.getOrigin().getAlias() == null) {
+        expression.getOrigin().setAlias(DEFAULT_ALIAS_PREFIX + (counter++));
+      }
+
+      for (final MatchPathItem item : expression.getItems()) {
+        if (item.getFilter() == null) {
+          item.setFilter(new MatchFilter());
+        }
+        if (item.getFilter().getAlias() == null) {
+          item.getFilter().setAlias(DEFAULT_ALIAS_PREFIX + (counter++));
+        }
+      }
+    }
+  }
+
+  private Map<String, Long> estimateRootEntries(final Map<String, String> aliasUserTypes, final Map<String, String> aliasClusters,
+      final Map<String, Rid> aliasRids, final Map<String, WhereClause> aliasFilters, final CommandContext context) {
+    final Set<String> allAliases = new LinkedHashSet<>();
+    allAliases.addAll(aliasUserTypes.keySet());
+    allAliases.addAll(aliasFilters.keySet());
+    allAliases.addAll(aliasClusters.keySet());
+    allAliases.addAll(aliasRids.keySet());
+
+    final Schema schema = context.getDatabase().getSchema();
+
+    final Map<String, Long> result = new LinkedHashMap<>();
+    for (final String alias : allAliases) {
+      final String typeName = aliasUserTypes.get(alias);
+      final String bucketName = aliasClusters.get(alias);
+      final Rid rid = aliasRids.get(alias);
+
+      // existsType(), NOT getType(): getType() RAISES ON AN UNKNOWN NAME, SO A null CHECK ON IT NEVER REACHED THIS MESSAGE
+      if (typeName != null && !schema.existsType(typeName))
+        throw new CommandExecutionException("Type '" + typeName + "' not defined");
+      // #5636: getBucketByName(String) raises on an unknown name, so a null check on it never reached the MATCH-specific message
+      if (bucketName != null && !schema.existsBucket(bucketName))
+        throw new CommandExecutionException("Bucket '" + bucketName + "' not defined");
+
+      // A rid: BINDS THE NODE TO AT MOST ONE RECORD, WHATEVER ITS type: OR bucket: SAY: THE BEST ROOT THERE IS. IT USED TO BE
+      // ESTIMATED AS THE WHOLE TYPE WHEN A type: WAS GIVEN TOO, AND NOT AT ALL WITHOUT ONE (ISSUE #9912). A RID THAT READS
+      // ANOTHER ALIAS THROUGH $matched CANNOT BE RESOLVED BEFORE THAT ALIAS IS BOUND, SO IT IS NOT A ROOT CANDIDATE
+      if (rid != null && !ridReadsMatched(alias)) {
+        result.put(alias, 1L);
+        continue;
+      }
+
+      if (typeName == null && bucketName == null) {
+        continue;
+      }
+
+      if (typeName != null) {
+        final DocumentType oClass = schema.getType(typeName);
+        final long upperBound;
+        final WhereClause filter = aliasFilters.get(alias);
+        // A FILTER THAT READS $matched CANNOT BE ESTIMATED BEFORE THE ALIASES IT READS ARE BOUND (ISSUE #7434), NOR ONE THAT READS
+        // $depth BEFORE A TRAVERSAL GIVES IT A VALUE (ISSUE #10216)
+        if (filter != null && matchedDependencies(filter).isEmpty() && !readsDepth(filter)) {
+          upperBound = filter.estimate(oClass, threshold, context);
+        } else {
+          upperBound = context.getDatabase().countType(oClass.getName(), true);
+        }
+        result.put(alias, upperBound);
+      } else if (bucketName != null) {
+        final Database db = context.getDatabase();
+        final int bucketId = schema.getBucketByName(bucketName).getFileId();
+        final DocumentType oClass = db.getSchema().getTypeByBucketId(bucketId);
+        if (oClass != null) {
+          final long upperBound;
+          final WhereClause filter = aliasFilters.get(alias);
+          if (filter != null && matchedDependencies(filter).isEmpty() && !readsDepth(filter)) {
+            // AN UNKNOWN FILTER ESTIMATE STAYS UNKNOWN: IT IS NOT A BOUND TO TAKE THE min WITH (ISSUE #9908)
+            final long filterEstimate = filter.estimate(oClass, threshold, context);
+            upperBound = filterEstimate == WhereClause.UNKNOWN_ESTIMATE ?
+                WhereClause.UNKNOWN_ESTIMATE :
+                Math.min(db.countBucket(bucketName), filterEstimate);
+          } else {
+            upperBound = db.countBucket(bucketName);
+          }
+          result.put(alias, upperBound);
+        } else {
+          result.put(alias, db.countBucket(bucketName));
+        }
+      }
+    }
+    return result;
+  }
+
+}
