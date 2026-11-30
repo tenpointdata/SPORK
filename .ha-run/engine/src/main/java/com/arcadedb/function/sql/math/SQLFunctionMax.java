@@ -1,0 +1,129 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.function.sql.math;
+
+import com.arcadedb.database.Identifiable;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.MultiValue;
+import com.arcadedb.function.sql.SQLAggregatedFunction;
+import com.arcadedb.schema.Type;
+
+import java.util.Collection;
+
+/**
+ * Compute the maximum value for a field. Uses the context to save the last maximum number. When different Number class are used,
+ * take the class with most precision.
+ *
+ * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
+ */
+public class SQLFunctionMax extends SQLAggregatedFunction {
+  public static final String NAME = "max";
+
+  private Object context;
+
+  public SQLFunctionMax() {
+    super(NAME);
+  }
+
+  @SuppressWarnings({ "unchecked", "rawtypes" })
+  public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
+      final CommandContext ctx) {
+    // calculate max value for current record
+    // consider both collection of parameters and collection in each parameter
+    Object max = null;
+    for (Object item : params) {
+      // an ARRAY_OF_* value is a collection here as a LIST is, the set of its elements; a byte[] is the BINARY scalar (issue #10697)
+      if (item instanceof Collection<?> || MultiValue.isSequenceArray(item)) {
+        for (Object subitem : MultiValue.getMultiValueIterable(item)) {
+          if (subitem instanceof Number subNumber && max instanceof Number maxNumber &&//
+              !subitem.getClass().equals(max.getClass())) {
+            final Number[] converted = Type.castComparableNumber(subNumber, maxNumber);
+            subitem = converted[0];
+            max = converted[1];
+          }
+          if (max == null || subitem != null && compareValues(subitem, max) > 0)
+            max = subitem;
+        }
+      } else {
+        if (item instanceof Number number && max instanceof Number number1 &&//
+            !item.getClass().equals(max.getClass())) {
+          final Number[] converted = Type.castComparableNumber(number, number1);
+          item = converted[0];
+          max = converted[1];
+        }
+        if (max == null || item != null && compareValues(item, max) > 0)
+          max = item;
+      }
+    }
+
+    // what to do with the result, for current record, depends on how this function has been invoked
+    // for an unique result aggregated from all output records
+    if (aggregateResults() && max != null) {
+      accumulate(max);
+      return null;
+    }
+
+    // for non aggregated results (a result per output record)
+    return max;
+  }
+
+  public boolean aggregateResults() {
+    // LET definitions (contain $current) does not require results aggregation
+    return configuredParameters != null && ((configuredParameters.length == 1) && !configuredParameters[0].toString()
+        .contains("$current"));
+  }
+
+  /** Folds one row's max into the cross-row one. */
+  private void accumulate(Object max) {
+    if (context == null)
+      // FIRST TIME
+      context = max;
+    else {
+      if (context instanceof Number number && max instanceof Number number1) {
+        final Number[] casted = Type.castComparableNumber(number, number1);
+        context = casted[0];
+        max = casted[1];
+      }
+      if (compareValues(context, max) < 0)
+        // BIGGER
+        context = max;
+    }
+  }
+
+  @Override
+  public boolean canMergePartials() {
+    return aggregateResults();
+  }
+
+  @Override
+  public void mergePartial(final SQLAggregatedFunction other) {
+    final Object partial = ((SQLFunctionMax) other).context;
+    if (partial != null)
+      accumulate(partial);
+  }
+
+  public String getSyntax() {
+    return "max(<field> [,<field>*])";
+  }
+
+  @Override
+  public Object getResult() {
+    return context;
+  }
+}

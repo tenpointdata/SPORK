@@ -28,6 +28,7 @@ import com.arcadedb.query.opencypher.procedures.db.DbMigrateLegacyTemporals;
 import com.arcadedb.query.opencypher.procedures.db.DbPropertyKeys;
 import com.arcadedb.query.opencypher.procedures.db.DbRelationshipTypes;
 import com.arcadedb.query.opencypher.procedures.db.DbSchemaVisualization;
+import com.arcadedb.query.opencypher.procedures.geo.GeoNearest;
 import com.arcadedb.query.opencypher.procedures.algo.AlgoAPSP;
 import com.arcadedb.query.opencypher.procedures.algo.AlgoAStar;
 import com.arcadedb.query.opencypher.procedures.algo.AlgoAdamicAdar;
@@ -98,6 +99,10 @@ import com.arcadedb.query.opencypher.procedures.algo.AlgoTriangleCount;
 import com.arcadedb.query.opencypher.procedures.algo.AlgoVoteRank;
 import com.arcadedb.query.opencypher.procedures.algo.AlgoWCC;
 import com.arcadedb.query.opencypher.procedures.control.DoWhen;
+import com.arcadedb.query.opencypher.procedures.identity.IdentityCandidates;
+import com.arcadedb.query.opencypher.procedures.identity.IdentityCohesion;
+import com.arcadedb.query.opencypher.procedures.identity.IdentityCompare;
+import com.arcadedb.query.opencypher.procedures.identity.IdentityFeatures;
 import com.arcadedb.query.opencypher.procedures.merge.MergeNode;
 import com.arcadedb.query.opencypher.procedures.merge.MergeRelationship;
 import com.arcadedb.query.opencypher.procedures.meta.MetaGraph;
@@ -112,6 +117,17 @@ import com.arcadedb.query.opencypher.procedures.path.PathSubgraphAll;
 import com.arcadedb.query.opencypher.procedures.path.PathSubgraphNodes;
 import com.arcadedb.query.opencypher.procedures.refactor.RefactorCloneNodesWithRelationships;
 import com.arcadedb.query.opencypher.procedures.refactor.RefactorMergeNodes;
+import com.arcadedb.query.opencypher.procedures.selection.SelectionCombine;
+import com.arcadedb.query.opencypher.procedures.selection.SelectionCompare;
+import com.arcadedb.query.opencypher.procedures.selection.SelectionDrop;
+import com.arcadedb.query.opencypher.procedures.selection.SelectionGet;
+import com.arcadedb.query.opencypher.procedures.selection.SelectionMembers;
+import com.arcadedb.query.opencypher.procedures.selection.SelectionPurge;
+import com.arcadedb.query.opencypher.procedures.selection.SelectionSave;
+import com.arcadedb.query.opencypher.procedures.selection.SelectionVenn;
+import com.arcadedb.query.opencypher.procedures.similarity.SimilarityCluster;
+import com.arcadedb.query.opencypher.procedures.similarity.SimilarityCompare;
+import com.arcadedb.query.opencypher.procedures.similarity.SimilarityHashNeighbors;
 
 import java.util.Collection;
 import java.util.Collections;
@@ -304,10 +320,31 @@ public final class CypherProcedureRegistry {
     registerMetaProcedures();
     // Database index procedures (Neo4j compatibility)
     registerDbProcedures();
+    // Geospatial procedures
+    registerGeoProcedures();
     // Control-flow procedures (APOC compatibility)
     registerControlProcedures();
     // Refactor procedures (APOC compatibility)
     registerRefactorProcedures();
+    // Selection procedures (set algebra and compare over 2 to 8 selections)
+    registerSelectionProcedures();
+    // Identity resolution procedures (cluster compare and cohesion)
+    registerIdentityProcedures();
+    // Similarity procedures (perceptual hash and stylometry clustering, compare, near-duplicate lookup)
+    registerSimilarityProcedures();
+  }
+
+  private static void registerSimilarityProcedures() {
+    register(new SimilarityCluster());
+    register(new SimilarityCompare());
+    register(new SimilarityHashNeighbors());
+  }
+
+  private static void registerIdentityProcedures() {
+    register(new IdentityCompare());
+    register(new IdentityCohesion());
+    register(new IdentityCandidates());
+    register(new IdentityFeatures());
   }
 
   private static void registerMergeProcedures() {
@@ -407,6 +444,10 @@ public final class CypherProcedureRegistry {
     register(new DbSchemaVisualization("db.schema.visualization"));
   }
 
+  private static void registerGeoProcedures() {
+    register(new GeoNearest());
+  }
+
   private static void registerMetaProcedures() {
     register(new MetaGraph());
     register(new MetaSchema());
@@ -422,5 +463,16 @@ public final class CypherProcedureRegistry {
   private static void registerRefactorProcedures() {
     register(new RefactorMergeNodes());
     register(new RefactorCloneNodesWithRelationships());
+  }
+
+  private static void registerSelectionProcedures() {
+    register(new SelectionVenn());
+    register(new SelectionCompare());
+    register(new SelectionSave());
+    register(new SelectionCombine());
+    register(new SelectionGet());
+    register(new SelectionMembers());
+    register(new SelectionDrop());
+    register(new SelectionPurge());
   }
 }

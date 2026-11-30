@@ -1,0 +1,183 @@
+<div class="tab-pane fade" id="tab-api" role="tabpanel">
+  <div class="docs-panel">
+    <!-- Left: Endpoint List -->
+    <div class="docs-sidebar docs-sidebar-api">
+      <div class="docs-sidebar-header">
+        <span class="docs-sidebar-title"><i class="fa fa-plug"></i> HTTP API Reference</span>
+        <a class="docs-open-external" href="https://docs.arcadedb.com/#http-json-api" target="_blank" title="Open full docs">
+          <i class="fa fa-external-link-alt"></i>
+        </a>
+      </div>
+
+      <div class="docs-sidebar-body">
+        <!-- Health & Status -->
+        <div class="api-section">
+          <div class="api-section-label">Health &amp; Status</div>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["ready",{"$":"this"}]'>
+            <span class="api-method api-method-get">GET</span>
+            <span class="api-path">/api/v1/ready</span>
+            <span class="api-desc">Server readiness check</span>
+          </button>
+        </div>
+
+        <!-- Authentication -->
+        <div class="api-section">
+          <div class="api-section-label">Authentication</div>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["login",{"$":"this"}]'>
+            <span class="api-method api-method-post">POST</span>
+            <span class="api-path">/api/v1/login</span>
+            <span class="api-desc">Authenticate with credentials</span>
+          </button>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["logout",{"$":"this"}]'>
+            <span class="api-method api-method-post">POST</span>
+            <span class="api-path">/api/v1/logout</span>
+            <span class="api-desc">End current session</span>
+          </button>
+        </div>
+
+        <!-- Query Execution -->
+        <div class="api-section">
+          <div class="api-section-label">Query Execution</div>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["queryGet",{"$":"this"}]'>
+            <span class="api-method api-method-get">GET</span>
+            <span class="api-path">/api/v1/query/{db}/{lang}/{cmd}</span>
+            <span class="api-desc">Execute a query via GET</span>
+          </button>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["queryPost",{"$":"this"}]'>
+            <span class="api-method api-method-post">POST</span>
+            <span class="api-path">/api/v1/query/{db}</span>
+            <span class="api-desc">Execute a query via POST</span>
+          </button>
+        </div>
+
+        <!-- Commands -->
+        <div class="api-section">
+          <div class="api-section-label">Commands</div>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["command",{"$":"this"}]'>
+            <span class="api-method api-method-post">POST</span>
+            <span class="api-path">/api/v1/command/{db}</span>
+            <span class="api-desc">Execute a database command</span>
+          </button>
+        </div>
+
+        <!-- Data Import -->
+        <div class="api-section">
+          <div class="api-section-label">Data Import</div>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["batch",{"$":"this"}]'>
+            <span class="api-method api-method-post">POST</span>
+            <span class="api-path">/api/v1/batch/{db}</span>
+            <span class="api-desc">Batch import vertices &amp; edges</span>
+          </button>
+        </div>
+
+        <!-- Transactions -->
+        <div class="api-section">
+          <div class="api-section-label">Transactions</div>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["begin",{"$":"this"}]'>
+            <span class="api-method api-method-post">POST</span>
+            <span class="api-path">/api/v1/begin/{db}</span>
+            <span class="api-desc">Begin a new transaction</span>
+          </button>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["commit",{"$":"this"}]'>
+            <span class="api-method api-method-post">POST</span>
+            <span class="api-path">/api/v1/commit/{db}</span>
+            <span class="api-desc">Commit current transaction</span>
+          </button>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["rollback",{"$":"this"}]'>
+            <span class="api-method api-method-post">POST</span>
+            <span class="api-path">/api/v1/rollback/{db}</span>
+            <span class="api-desc">Rollback current transaction</span>
+          </button>
+        </div>
+
+        <!-- Server Management -->
+        <div class="api-section">
+          <div class="api-section-label">Server Management</div>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["serverGet",{"$":"this"}]'>
+            <span class="api-method api-method-get">GET</span>
+            <span class="api-path">/api/v1/server</span>
+            <span class="api-desc">Get server information</span>
+          </button>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["serverPost",{"$":"this"}]'>
+            <span class="api-method api-method-post">POST</span>
+            <span class="api-path">/api/v1/server</span>
+            <span class="api-desc">Execute server command</span>
+          </button>
+        </div>
+
+        <!-- Database Management -->
+        <div class="api-section">
+          <div class="api-section-label">Database Management</div>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["databases",{"$":"this"}]'>
+            <span class="api-method api-method-get">GET</span>
+            <span class="api-path">/api/v1/databases</span>
+            <span class="api-desc">List all databases</span>
+          </button>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["exists",{"$":"this"}]'>
+            <span class="api-method api-method-get">GET</span>
+            <span class="api-path">/api/v1/exists/{db}</span>
+            <span class="api-desc">Check if database exists</span>
+          </button>
+        </div>
+
+        <!-- TimeSeries -->
+        <div class="api-section">
+          <div class="api-section-label">TimeSeries</div>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["tsWrite",{"$":"this"}]'>
+            <span class="api-method api-method-post">POST</span>
+            <span class="api-path">/api/v1/ts/{db}/write</span>
+            <span class="api-desc">Ingest via Line Protocol</span>
+          </button>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["tsQuery",{"$":"this"}]'>
+            <span class="api-method api-method-post">POST</span>
+            <span class="api-path">/api/v1/ts/{db}/query</span>
+            <span class="api-desc">Query timeseries data</span>
+          </button>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["tsLatest",{"$":"this"}]'>
+            <span class="api-method api-method-get">GET</span>
+            <span class="api-path">/api/v1/ts/{db}/latest</span>
+            <span class="api-desc">Get latest value</span>
+          </button>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["tsGrafanaHealth",{"$":"this"}]'>
+            <span class="api-method api-method-get">GET</span>
+            <span class="api-path">/api/v1/ts/{db}/grafana/health</span>
+            <span class="api-desc">Grafana health check</span>
+          </button>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["tsGrafanaMetadata",{"$":"this"}]'>
+            <span class="api-method api-method-get">GET</span>
+            <span class="api-path">/api/v1/ts/{db}/grafana/metadata</span>
+            <span class="api-desc">Grafana metadata</span>
+          </button>
+          <button type="button" class="api-endpoint" data-on-click="showApiDetail" data-args='["tsGrafanaQuery",{"$":"this"}]'>
+            <span class="api-method api-method-post">POST</span>
+            <span class="api-path">/api/v1/ts/{db}/grafana/query</span>
+            <span class="api-desc">Grafana DataFrame query</span>
+          </button>
+        </div>
+
+        <!-- Documentation -->
+        <div class="api-section">
+          <div class="api-section-label">Documentation</div>
+          <button type="button" class="api-endpoint" data-on-click="openApiDocs">
+            <span class="api-method api-method-get">GET</span>
+            <span class="api-path">/docs</span>
+            <span class="api-desc">Swagger UI (interactive)</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Right: Endpoint Detail -->
+    <div class="api-detail-container" id="apiDetailPanel">
+      <div class="api-detail-welcome">
+        <div class="api-detail-welcome-icon"><i class="fa fa-plug"></i></div>
+        <h5>HTTP API Reference</h5>
+        <p>Select an endpoint from the sidebar to view its documentation, including request format, parameters, and response examples.</p>
+        <p class="api-detail-welcome-hint">All endpoints use JSON for request and response bodies. Authentication is via <code>Authorization: Bearer {token}</code> header after login.</p>
+        <a href="https://docs.arcadedb.com/#http-json-api" target="_blank" class="api-detail-docs-link"><i class="fa fa-external-link-alt"></i> Full HTTP API Documentation</a>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="js/studio-api.js"></script>
