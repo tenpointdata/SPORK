@@ -1,0 +1,734 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.opencypher.executor.steps;
+
+import com.arcadedb.database.BaseRecord;
+import com.arcadedb.database.Binary;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
+import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.SetClause;
+import com.arcadedb.query.opencypher.executor.CypherValues;
+import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
+import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.LabelReplacements;
+import com.arcadedb.query.opencypher.executor.RowAliases;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.QueryStatistics;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.schema.DocumentType;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * The single implementation of the openCypher SET clause: {@code SET n.prop = value}, {@code SET n[key] = value},
+ * {@code SET n = <map|node|relationship>}, {@code SET n += <map|node|relationship>} and {@code SET n:Label}.
+ * <p>
+ * It is shared by {@link SetStep} (the stand-alone clause) and by {@link MergeStep} ({@code ON CREATE SET} /
+ * {@code ON MATCH SET}). Both are fed by the same parser production ({@code visitSetClause}), so both see every SET
+ * shape, and a second hand-maintained copy of the switch drifted from this one in both directions: the MERGE copy
+ * dropped the dynamic-key and expression-target items and skipped the property-value type check (issue #6831), while
+ * this one refused a node or relationship right-hand side that the MERGE copy handled (issue #6832).
+ * <p>
+ * The two call sites still differ on two deliberate points, hence the two factory methods:
+ * <ul>
+ *   <li><b>reloading the write target</b> ({@link #forSetClause}): a stand-alone SET reloads each target to its
+ *       latest committed version before evaluating the right-hand side, so a concurrent commit is observed instead of
+ *       being silently overwritten (issue #5227). A MERGE action first evaluates against the record it matched, and
+ *       reloads only a target that evaluation shows it will write, then evaluates the right-hand sides again against
+ *       the reloaded record (issue #8538). Reloading every target up front would pin the page of every matched record
+ *       and reintroduce exactly the write-conflict storm the next point exists to prevent;</li>
+ *   <li><b>skipping a no-op property write</b> ({@link #forMergeAction}): re-asserting an unchanged value bumps the
+ *       record's MVCC version and invalidates it for every concurrent reader. A high-throughput MERGE that re-writes
+ *       constant attributes on a shared vertex turns read-only matches into a conflict storm, so the write (not the
+ *       statistic, which Neo4j still counts) is skipped when the value is unchanged (issue #4474).</li>
+ * </ul>
+ *
+ * @author Luca Garulli (l.garulli@arcadedata.com)
+ */
+public final class SetClauseApplier {
+  // Evaluation rounds allowed beyond one per item before the clause is refused as a conflict (#8538)
+  private static final int MAX_EXTRA_RELOAD_ROUNDS = 16;
+
+  private final CommandContext      context;
+  private final ExpressionEvaluator evaluator;
+  private final boolean             reloadLatestTarget;
+  private final boolean             skipUnchangedPropertyWrites;
+  // The records the clause reloaded while applying the current row (#8538), reused across rows. Not thread-safe, like
+  // SetStep's writtenDocs: every SetStep and MergeStep builds its own applier and applies its rows one at a time.
+  private       Set<RID>            reloadedRids;
+
+  private SetClauseApplier(final CommandContext context, final ExpressionEvaluator evaluator,
+      final boolean reloadLatestTarget, final boolean skipUnchangedPropertyWrites) {
+    this.context = context;
+    this.evaluator = evaluator;
+    this.reloadLatestTarget = reloadLatestTarget;
+    this.skipUnchangedPropertyWrites = skipUnchangedPropertyWrites;
+  }
+
+  /**
+   * The stand-alone {@code SET} clause: reloads the write target to its latest committed version, and writes every
+   * item unconditionally.
+   */
+  public static SetClauseApplier forSetClause(final CommandContext context, final ExpressionEvaluator evaluator) {
+    return new SetClauseApplier(context, evaluator, true, false);
+  }
+
+  /**
+   * A {@code MERGE} action ({@code ON CREATE SET} / {@code ON MATCH SET}): the record is already the one this
+   * transaction matched or created, and an unchanged property value is not re-written.
+   */
+  public static SetClauseApplier forMergeAction(final CommandContext context, final ExpressionEvaluator evaluator) {
+    return new SetClauseApplier(context, evaluator, false, true);
+  }
+
+  /**
+   * Applies every item of {@code setClause} to {@code result}.
+   *
+   * @param setClause         the clause to apply; a null or empty clause is a no-op
+   * @param result            the row carrying the variables the clause writes to
+   * @param writtenDocs       the latest written state per RID, so that a later write reads through an earlier one:
+   *                          across the items of this clause, and - for a caller that keeps the map across rows, as
+   *                          the stand-alone SET step does - across a row fanout onto the same record
+   * @param labelReplacements the vertices a label write already replaced, and the machinery to perform the next one
+   */
+  public void apply(final SetClause setClause, final Result result, final Map<RID, MutableDocument> writtenDocs,
+      final LabelReplacements labelReplacements) {
+    if (setClause == null || setClause.isEmpty())
+      return;
+
+    // Pre-resolve any vertex aliases that were replaced by a label change on a prior row so that property-SET
+    // operations (which go through resolveLatestDoc) observe the live vertex rather than the deleted original.
+    labelReplacements.redirect(result);
+
+    final List<SetClause.SetItem> items = setClause.getItems();
+    if (reloadedRids != null)
+      reloadedRids.clear();
+
+    // Phase 1: evaluate all right-hand-side expressions against the graph state *before* the SET clause runs.
+    // openCypher / Neo4j SET is a simultaneous assignment: every read must observe the pre-clause value, never a
+    // value written by an earlier item in the same clause (issue #5190). E.g. "SET a.x = a.y, a.y = a.x" must swap
+    // rather than copy.
+    //
+    // #5227: for a stand-alone SET the pre-clause snapshot must be the LATEST COMMITTED state (what a locked read
+    // would observe), NOT the possibly-stale record snapshot the MATCH loaded. reloadTarget() below reloads each
+    // variable target to its current committed version before its right-hand side is evaluated, so a concurrent
+    // transaction that committed between the MATCH read and this write is observed here instead of being silently
+    // overwritten (a lost update on e.g. "SET a.c = a.c + 1"). The page pinned by the reload makes any commit that
+    // lands AFTER this point fail the MVCC version check at commit, surfacing a retryable conflict the auto-retry
+    // loop re-runs cleanly.
+    final Object[] values = new Object[items.size()];
+    final Object[] targets = new Object[items.size()];
+    final String[] keys = new String[items.size()];
+    final boolean[] keyIsNull = new boolean[items.size()];
+    if (skipUnchangedPropertyWrites)
+      alignAliasesOfTargets(items, result, writtenDocs);
+    evaluateRightHandSides(items, result, writtenDocs, reloadLatestTarget, values, targets, keys, keyIsNull);
+
+    // #8538: only values evaluated against the reloaded write targets are written, see reloadWrittenTargets(). Repeated
+    // because a reload can change what another item writes (SET c.k = c.k + 1, d.n = d.n + c.k) or which record an
+    // expression target names (SET (CASE WHEN c.k = 0 THEN c ELSE d END).n = ...). A round counts only when it reloads
+    // a record no earlier round reloaded, so the loop settles; one that keeps finding new records is refused as a
+    // retryable conflict rather than writing a value computed from a record it never reloaded. That cap is a safety
+    // net no test reaches: a clause names finitely many records, and each can add at most one round.
+    int rounds = 0;
+    while (reloadWrittenTargets(items, result, writtenDocs, values, targets, keys, keyIsNull)) {
+      if (++rounds > items.size() + MAX_EXTRA_RELOAD_ROUNDS)
+        throw new ConcurrentModificationException("The SET clause did not settle on its write targets after " + rounds
+            + " reloads. Please retry the operation");
+      evaluateRightHandSides(items, result, writtenDocs, false, values, targets, keys, keyIsNull);
+    }
+
+    // Phase 2: apply the writes using the pre-computed snapshot values.
+    for (int i = 0; i < items.size(); i++) {
+      final SetClause.SetItem item = items.get(i);
+      switch (item.getType()) {
+      case PROPERTY:
+        applyPropertySet(item, result, writtenDocs, labelReplacements, values[i], targets[i], keys[i], keyIsNull[i]);
+        break;
+      case REPLACE_MAP:
+        applyReplaceMap(item, result, writtenDocs, asPropertyMap(values[i]));
+        break;
+      case MERGE_MAP:
+        applyMergeMap(item, result, writtenDocs, asPropertyMap(values[i]));
+        break;
+      case LABELS:
+        applyLabels(item, result, writtenDocs, labelReplacements, asLabelList(values[i]));
+        break;
+      }
+    }
+  }
+
+  /**
+   * Phase 1 of {@link #apply}: evaluates every right-hand side (and every computed target and key) of the clause against
+   * the pre-clause state, into the given arrays.
+   *
+   * @param reload whether each variable target is first reloaded to its latest committed version (issue #5227)
+   */
+  private void evaluateRightHandSides(final List<SetClause.SetItem> items, final Result result,
+      final Map<RID, MutableDocument> writtenDocs, final boolean reload, final Object[] values, final Object[] targets,
+      final String[] keys, final boolean[] keyIsNull) {
+    for (int i = 0; i < items.size(); i++) {
+      final SetClause.SetItem item = items.get(i);
+      switch (item.getType()) {
+      case PROPERTY:
+        // Resolve the latest doc first so self-referential reads across row fanout (e.g. via UNWIND) observe
+        // prior-row writes, then snapshot target + key + value.
+        if (reload)
+          reloadTarget(item.getVariable(), result, writtenDocs);
+        if (item.getTargetExpression() != null) {
+          // WHICH record an expression target names is a read of the graph too, so it is answered from the
+          // pre-clause state like every other read: "SET n.enabled = false, (CASE WHEN n.enabled THEN n END).flag = 1"
+          // writes the flag, because n.enabled was true when the clause began. Phase 2 re-resolves the captured
+          // record through labelReplacements, so a label write earlier in the clause still moves the write with it.
+          targets[i] = evaluator.evaluate(item.getTargetExpression(), result, context);
+          // #5795: the CASE branch (or bracket-syntax base) can itself resolve to a variable that was deleted
+          // earlier in the same query, e.g. SET (CASE WHEN true THEN t END).v = 99 after DELETE t. Unlike the
+          // plain-variable branch, this path never goes through resolveLatestDoc(), so the check happens here.
+          DeletedEntityMarker.checkNotDeleted(targets[i]);
+        }
+        if (item.getKeyExpression() != null) {
+          final Object keyValue = evaluator.evaluate(item.getKeyExpression(), result, context);
+          // Assigned on every pass: a re-evaluation after a reload (#8538) can turn a null key into a real one
+          keyIsNull[i] = keyValue == null;
+          keys[i] = keyIsNull[i] ? null : keyValue.toString();
+        }
+        // Coerce and validate HERE so an invalid value rejects the clause before any of it has been written: the
+        // step rolls back only a transaction it opened itself, so a value refused halfway through would otherwise
+        // leave the earlier items behind in the caller's transaction.
+        // The property name is the static one when the clause spells it (SET n.m2 = ...), the resolved key when it
+        // computes it (SET n[$k] = ...); either way it is what a refusal has to be able to name (issue #7729).
+        values[i] = coerceAndValidate(evaluator.evaluate(item.getValueExpression(), result, context),
+            item.getProperty() != null ? item.getProperty() : keys[i], item.getValueExpression());
+        break;
+      case REPLACE_MAP:
+      case MERGE_MAP:
+        if (reload)
+          reloadTarget(item.getVariable(), result, writtenDocs);
+        // Materialise the properties HERE, not at write time: an entity right-hand side evaluates to the live record,
+        // so deferring the copy to phase 2 would let an earlier item of this same clause be read back through it
+        // ("SET b.name = 'new', a = b" must copy b's PRE-clause name). Resolving the shape now also means a
+        // right-hand side that is neither an entity nor a map fails the clause before any of it has been written.
+        values[i] = toPropertyMap(evaluator.evaluate(item.getValueExpression(), result, context),
+            item.getType() == SetClause.SetType.REPLACE_MAP ? "=" : "+=", item.getValueExpression());
+        break;
+      case LABELS:
+        // A Cypher 25 dynamic label - SET n:$(expr) - is a read of the row, so it is answered from the pre-clause
+        // state like every other right-hand side, and it is validated here so an unusable label rejects the clause
+        // before any of it has been written (issue #7059).
+        values[i] = resolveLabels(item, result);
+        break;
+      }
+    }
+  }
+
+  /**
+   * #8538: reloads, to its latest committed version, every target the clause is going to write that the first pass did
+   * not reload already, which is what pins its page for the commit-time conflict check: every variable target of a
+   * MERGE action, and every expression target of either kind of clause. Writing values evaluated against the record
+   * the row carries would be a lost update, because {@code modify()} silently reloads a record whose page moved on, so
+   * "ON MATCH SET c.n = c.n + 1" would overwrite a concurrent commit with a value computed from the older image while
+   * the reload made that image look current to every commit-time check.
+   * <p>
+   * The caller evaluates every right-hand side again after a reload, and only the last result is written: the data is
+   * always right, but a non-idempotent expression ({@code rand()}, a custom function with side effects) runs more than
+   * once, and an expensive one (a pattern comprehension, a COLLECT subquery) costs more than once in a MERGE action
+   * that writes. Every pass validates exactly like the first.
+   * <p>
+   * A target a MERGE action leaves untouched (an unchanged value, issue #4474) is not pinned, so a read-only match
+   * stays conflict-free. That decision is taken on the record the row read: when a concurrent commit changed the
+   * property to another value in between, the MERGE action keeps that value instead of writing its own, which a serial
+   * execution after that commit would have done. This is the price of #4474 and deliberate, not a lost update: no
+   * committed write disappears. The decision is taken on the values of the previous pass, so a reload can turn an item
+   * judged a no-op into a write: the caller then calls this method again, which reloads that item's target too. A map
+   * item always counts as a write, as it already did: {@link #applyMergeMap} and {@link #applyReplaceMap} always call
+   * {@code modify()}. A label write is not a reload trigger here: its right-hand side never reads the record's
+   * properties, and the rewrite reloads the vertex it copies itself ({@link LabelReplacements#replace}).
+   *
+   * @return whether any target was replaced in the row by its reloaded version, so the right-hand sides must be
+   * evaluated again
+   */
+  private boolean reloadWrittenTargets(final List<SetClause.SetItem> items, final Result result,
+      final Map<RID, MutableDocument> writtenDocs, final Object[] values, final Object[] targets, final String[] keys,
+      final boolean[] keyIsNull) {
+    boolean reloaded = false;
+    for (int i = 0; i < items.size(); i++) {
+      final SetClause.SetItem item = items.get(i);
+      switch (item.getType()) {
+      case PROPERTY: {
+        if (keyIsNull[i])
+          break;
+        final String propertyName = item.getKeyExpression() != null ? keys[i] : item.getProperty();
+        if (item.getTargetExpression() != null) {
+          // An expression target (SET (CASE WHEN ... THEN n END).p = ...) names a record of the row that no variable
+          // of the item names, so a stand-alone SET did not reload it either: both reload it here, in every alias. It is
+          // reloaded even when the first pass judges the write a no-op: its record is only known once evaluated, too
+          // late for alignAliasesOfTargets(), so the right-hand side may have read a different image of it through
+          // another alias. applyPropertySet() still skips the write if the value turns out unchanged.
+          if (targets[i] instanceof Document doc && reloadDocument(doc, result, null))
+            reloaded = true;
+        } else if (!reloadLatestTarget && item.getVariable() != null) {
+          final Document doc = resolveLatestDoc(item.getVariable(), result, writtenDocs);
+          if (doc != null && writesProperty(doc, propertyName, values[i]) && reloadTarget(item.getVariable(), result,
+              writtenDocs))
+            reloaded = true;
+        }
+        break;
+      }
+      case REPLACE_MAP:
+      case MERGE_MAP:
+        if (!reloadLatestTarget && values[i] != null && reloadTarget(item.getVariable(), result, writtenDocs))
+          reloaded = true;
+        break;
+      default:
+        break;
+      }
+    }
+    return reloaded;
+  }
+
+  /**
+   * Replaces {@code doc} with its mutable version, pinning its page and reloading it if the page moved on, in every
+   * alias of the row that binds the record (a row can bind it twice: WITH c, c AS d), and in {@code variable} when the
+   * record has no identity to match aliases by.
+   *
+   * @return whether the content the row held was not the one the write will be based on, so the right-hand sides
+   * evaluated against it must be evaluated again. That is the case when {@code modify()} reloaded the record (it
+   * replaces the record's buffer) or answered with the copy this transaction already modified, and only the first time
+   * the clause reaches that record: an expression target such as {@code startNode(r)} loads a fresh copy at each
+   * evaluation, and a copy of an already pinned page holds the latest committed content.
+   */
+  private boolean reloadDocument(final Document doc, final Result result, final String variable) {
+    if (doc instanceof MutableDocument)
+      return false;
+    final RID rid = doc.getIdentity();
+    // Every record a row binds is a BaseRecord; anything else has no image to compare, so it always re-evaluates
+    final BaseRecord record = doc instanceof BaseRecord baseRecord ? baseRecord : null;
+    final Binary readImage = record != null ? record.getBuffer() : null;
+    final MutableDocument mutable = doc.modify();
+    if (mutable == doc)
+      return false;
+    // #8610: the values this clause writes are evaluated again against the reloaded content (below), never against the
+    // read that went stale, so the write is not the stale read-modify-write the save refuses
+    mutable.clearBasedOnStaleRead();
+    if (rid != null)
+      RowAliases.propagateUpdate(result, doc, mutable);
+    if (variable != null)
+      ((ResultInternal) result).setProperty(variable, mutable);
+
+    // Coupled to how modify() hands a record over (ImmutableDocument.prepareForModify): a reload REPLACES the record's
+    // buffer (BaseRecord.reload), so only a record whose buffer changed identity can have moved on since the read, and
+    // then only if the bytes differ: a record found through an index carries no page version, so modify() reloads it
+    // every time, and comparing the bytes is what keeps the uncontended write at a single evaluation. A lazily loaded
+    // record had no buffer to compare, and the transaction's own modified copy, answered from its record cache, can
+    // differ from the committed image the row read (an UNWIND fanning out onto a record already written re-evaluates
+    // once per row for that reason). Any of the three asks for a new evaluation.
+    final Binary current = record != null ? record.getBuffer() : null;
+    final boolean contentChanged = readImage == null || (current != readImage && !sameContent(readImage, current))
+        || (rid != null && context.getDatabase().getTransaction().getRecordFromCache(rid) == mutable);
+    // A record with no identity has nothing to reload, so it never asks for another round: the loop would not settle
+    if (!contentChanged || rid == null)
+      return false;
+    if (reloadedRids == null)
+      reloadedRids = new HashSet<>();
+    return reloadedRids.add(rid);
+  }
+
+  private static boolean sameContent(final Binary a, final Binary b) {
+    return b != null && a.size() == b.size() && a.isSameRegionAs(0, b, 0, a.size());
+  }
+
+  /**
+   * #8538: points every alias of the row that binds the record of a variable target at that target's own instance
+   * (MATCH (d) MERGE (c) binds the same record twice, possibly read at different times). The no-op decision of a MERGE
+   * action compares a value with the target, which is only sound when the right-hand side read the same image of the
+   * record: "ON MATCH SET c.n = d.n + 1" with a stale d and a fresh c computes exactly the value c already holds, and
+   * the skipped write would lose the increment.
+   */
+  private void alignAliasesOfTargets(final List<SetClause.SetItem> items, final Result result,
+      final Map<RID, MutableDocument> writtenDocs) {
+    for (final SetClause.SetItem item : items) {
+      if (item.getVariable() == null || item.getType() == SetClause.SetType.LABELS)
+        continue;
+      final Document doc = resolveLatestDoc(item.getVariable(), result, writtenDocs);
+      if (doc != null)
+        RowAliases.propagateUpdate(result, doc, doc);
+    }
+  }
+
+  /**
+   * Whether setting {@code propertyName} to {@code value} changes {@code doc}: a MERGE action skips the write otherwise
+   * (issue #4474).
+   */
+  private static boolean writesProperty(final Document doc, final String propertyName, final Object value) {
+    if (value == null)
+      return doc.has(propertyName);
+    return !CypherValues.equalValues(doc.get(propertyName), value);
+  }
+
+  private void applyPropertySet(final SetClause.SetItem item, final Result result,
+      final Map<RID, MutableDocument> writtenDocs, final LabelReplacements labelReplacements,
+      final Object precomputedValue, final Object precomputedTarget, final String precomputedKey,
+      final boolean keyIsNull) {
+    final Object obj;
+    final String variableToUpdate;
+
+    if (item.getTargetExpression() != null) {
+      // Expression target: SET (CASE WHEN ... THEN t END).prop = value, resolved in phase 1 against the pre-clause
+      // state. A label write earlier in this clause replaced the record it named, so follow that move: the captured
+      // vertex is the one the rewrite deleted.
+      obj = precomputedTarget instanceof Vertex vertex ? labelReplacements.resolve(vertex) : precomputedTarget;
+      if (obj == null)
+        return; // CASE returned null, no-op (conditional SET pattern)
+      variableToUpdate = null;
+    } else {
+      variableToUpdate = item.getVariable();
+      obj = resolveLatestDoc(variableToUpdate, result, writtenDocs);
+      if (obj == null)
+        return;
+    }
+
+    if (!(obj instanceof Document doc))
+      return;
+
+    // Resolve the property name. For dynamic bracket syntax (SET n[keyExpr] = value) the name is computed at runtime
+    // (snapshotted in phase 1); otherwise it is the static dot-syntax name.
+    final String propertyName;
+    if (item.getKeyExpression() != null) {
+      if (keyIsNull)
+        return; // null key is a no-op
+      propertyName = precomputedKey;
+    } else
+      propertyName = item.getProperty();
+
+    final Object value = precomputedValue;
+
+    // Issue #4474: a MERGE action never re-asserts a value the record already holds, because the write would bump
+    // the MVCC version and invalidate the record for every concurrent reader that had matched it. The statistic is
+    // still reported for an assignment, which is what Neo4j counts.
+    if (skipUnchangedPropertyWrites && !writesProperty(doc, propertyName, value)) {
+      // removing an absent property is no write and nothing to count; re-asserting a value still counts
+      if (value != null)
+        context.getStatistics().addPropertiesSet(1);
+      return;
+    }
+
+    final MutableDocument mutableDoc = doc.modify();
+    // When doc.modify() returns a fresher MutableDocument (e.g. from the tx cache in an outer transaction), update
+    // the result row so that later reads see the latest state, not the original snapshot.
+    if (mutableDoc != doc && variableToUpdate != null)
+      ((ResultInternal) result).setProperty(variableToUpdate, mutableDoc);
+
+    final boolean propertyExisted;
+    if (value == null) {
+      // Removing an absent property is a no-op for Neo4j-compatible statistics: only count it when the property
+      // actually existed before the removal.
+      propertyExisted = mutableDoc.has(propertyName);
+      mutableDoc.remove(propertyName);
+    } else {
+      mutableDoc.set(propertyName, value);
+      propertyExisted = true;
+    }
+    mutableDoc.save();
+
+    // Neo4j counts both a property assignment and a genuine (existing-property) null-valued removal under
+    // "properties set".
+    final QueryStatistics stats = context.getStatistics();
+    if (propertyExisted)
+      stats.addPropertiesSet(1);
+
+    // Record the latest written state so subsequent rows can read through it.
+    final RID savedRid = mutableDoc.getIdentity();
+    if (savedRid != null)
+      writtenDocs.put(savedRid, mutableDoc);
+
+    RowAliases.propagateUpdate(result, doc, mutableDoc);
+    // Fallback: ensure the named variable is updated even when doc has no identity yet
+    if (variableToUpdate != null && doc.getIdentity() == null)
+      ((ResultInternal) result).setProperty(variableToUpdate, mutableDoc);
+  }
+
+  private void applyReplaceMap(final SetClause.SetItem item, final Result result,
+      final Map<RID, MutableDocument> writtenDocs, final Map<String, Object> map) {
+    if (map == null)
+      return;
+
+    final Document doc = resolveLatestDoc(item.getVariable(), result, writtenDocs);
+    if (doc == null)
+      return;
+
+    final MutableDocument mutableDoc = doc.modify();
+    if (mutableDoc != doc)
+      ((ResultInternal) result).setProperty(item.getVariable(), mutableDoc);
+
+    // Remove all existing properties except internal ones
+    final Set<String> existingProps = new HashSet<>(mutableDoc.getPropertyNames());
+    for (final String prop : existingProps) {
+      if (!prop.startsWith("@"))
+        mutableDoc.remove(prop);
+    }
+
+    // Set new properties from map (skip null values - they mean "remove")
+    int propertiesSet = 0;
+    for (final Map.Entry<String, Object> entry : map.entrySet()) {
+      if (entry.getValue() != null) {
+        mutableDoc.set(entry.getKey(), entry.getValue());
+        propertiesSet++;
+      }
+    }
+
+    // Neo4j counts both the properties written and the pre-existing properties removed by the replace (i.e. not
+    // re-set with a non-null value), matching applyPropertySet/applyMergeMap.
+    propertiesSet += CypherStatisticsHelper.countRemovedProperties(existingProps, map);
+
+    mutableDoc.save();
+    context.getStatistics().addPropertiesSet(propertiesSet);
+    final RID savedRid = mutableDoc.getIdentity();
+    if (savedRid != null)
+      writtenDocs.put(savedRid, mutableDoc);
+    RowAliases.propagateUpdate(result, doc, mutableDoc);
+    if (doc.getIdentity() == null)
+      ((ResultInternal) result).setProperty(item.getVariable(), mutableDoc);
+  }
+
+  private void applyMergeMap(final SetClause.SetItem item, final Result result,
+      final Map<RID, MutableDocument> writtenDocs, final Map<String, Object> map) {
+    if (map == null)
+      return;
+
+    final Document doc = resolveLatestDoc(item.getVariable(), result, writtenDocs);
+    if (doc == null)
+      return;
+
+    final MutableDocument mutableDoc = doc.modify();
+    if (mutableDoc != doc)
+      ((ResultInternal) result).setProperty(item.getVariable(), mutableDoc);
+
+    // Merge: non-null values set the property, a null value removes it. Removing a property that does not exist is a
+    // no-op and is not counted (Neo4j reports properties-set only for changes).
+    int propertiesSet = 0;
+    for (final Map.Entry<String, Object> entry : map.entrySet()) {
+      if (entry.getValue() == null) {
+        if (mutableDoc.has(entry.getKey())) {
+          mutableDoc.remove(entry.getKey());
+          propertiesSet++;
+        }
+      } else {
+        mutableDoc.set(entry.getKey(), entry.getValue());
+        propertiesSet++;
+      }
+    }
+
+    mutableDoc.save();
+    context.getStatistics().addPropertiesSet(propertiesSet);
+    final RID savedRid = mutableDoc.getIdentity();
+    if (savedRid != null)
+      writtenDocs.put(savedRid, mutableDoc);
+    RowAliases.propagateUpdate(result, doc, mutableDoc);
+    if (doc.getIdentity() == null)
+      ((ResultInternal) result).setProperty(item.getVariable(), mutableDoc);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> asPropertyMap(final Object phase1Value) {
+    return (Map<String, Object>) phase1Value;
+  }
+
+  /**
+   * Resolves the right-hand side of {@code SET x = y} / {@code SET x += y} to the properties it contributes.
+   * <p>
+   * Cypher accepts a map literal, a node or a relationship there - copying every property off another entity is the
+   * documented way to clone one - so anything else is a type error rather than a discarded write (issue #6832). A
+   * null right-hand side stays a no-op, which is what the two callers get back as a null map.
+   */
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> toPropertyMap(final Object value, final String operator,
+      final Expression valueExpression) {
+    if (value == null)
+      return null;
+
+    final Map<String, Object> source;
+    if (value instanceof Map)
+      source = (Map<String, Object>) value;
+    else if (value instanceof Document sourceDoc)
+      source = sourceDoc.propertiesAsMap();
+    else
+      throw new IllegalArgumentException("TypeError: InvalidArgumentType - the right-hand side of '" + operator
+          + "' must be a map, a node or a relationship, but was " + value.getClass().getSimpleName());
+
+    // Always a copy, never the map itself. A MutableDocument hands out a live view of its own properties, and the
+    // replace form clears the target before reading this map, so "SET a = a" would otherwise read a map it has just
+    // emptied. Coercing and validating the entries here rather than at write time is what lets an invalid one reject
+    // the clause before any earlier item has been written.
+    // The origin is the record itself when the right-hand side was an entity: "SET t = n" names no property and no
+    // value, so without it a refusal can only say that something, somewhere, was a map. Otherwise it is the
+    // right-hand side as written, which is what names the parameter in "SET t += $p" (issue #7729).
+    final Object origin = value instanceof Document sourceRecord ? sourceRecord : valueExpression;
+    final Map<String, Object> materialised = new LinkedHashMap<>(source.size());
+    for (final Map.Entry<String, Object> entry : source.entrySet())
+      materialised.put(entry.getKey(), coerceAndValidate(entry.getValue(), entry.getKey(), origin));
+    return materialised;
+  }
+
+  private Document resolveLatestDoc(final String variable, final Result result,
+      final Map<RID, MutableDocument> writtenDocs) {
+    final Object raw = result.getProperty(variable);
+    // #5795: a node deleted earlier in the same query is replaced in the result row with a DeletedEntityMarker (see
+    // DeleteStep). Using it as a SET write target must fail the same way reading a property from it already does,
+    // instead of silently no-op'ing (which let the preceding DELETE commit while the SET vanished).
+    DeletedEntityMarker.checkNotDeleted(raw);
+    if (!(raw instanceof Document rawDoc))
+      return null;
+    final RID rid = rawDoc.getIdentity();
+    if (rid != null) {
+      final MutableDocument latest = writtenDocs.get(rid);
+      if (latest != null && latest != raw) {
+        ((ResultInternal) result).setProperty(variable, latest);
+        return latest;
+      }
+    }
+    return rawDoc;
+  }
+
+  /**
+   * #5227: resolves the target variable and replaces it in the result row with its mutable, latest-committed
+   * version so a SET right-hand side is evaluated against the current state of the record, not the snapshot the
+   * MATCH loaded. {@link com.arcadedb.database.ImmutableDocument#modify()} force-reloads a record that was read
+   * outside the write path to its latest committed version and pins its page in the transaction; evaluating the
+   * right-hand side against that (instead of a stale MATCH buffer) prevents concurrent read-modify-write updates
+   * from being silently lost, while the pinned page makes any later concurrent commit fail the commit-time MVCC
+   * version check as a retryable conflict. A record already written earlier in this transaction (in
+   * {@code writtenDocs}) is a {@link MutableDocument} whose {@code modify()} returns itself, so cross-row
+   * read-your-writes semantics are preserved.
+   * <p>
+   * A MERGE action does this only for a target it writes: see {@link #reloadWrittenTargets}.
+   *
+   * @return whether the row now holds a different record than before
+   */
+  private boolean reloadTarget(final String variable, final Result result, final Map<RID, MutableDocument> writtenDocs) {
+    if (variable == null)
+      return false;
+    final Document doc = resolveLatestDoc(variable, result, writtenDocs);
+    return doc != null && reloadDocument(doc, result, variable);
+  }
+
+  /**
+   * Resolves the labels this item writes: the statically written ones, plus whatever each Cypher 25
+   * {@code $(expression)} label evaluates to against the current row. A dynamic expression may yield a single label
+   * or a list of them, and a value that is not usable as a type name is refused rather than {@code toString()}-ed
+   * into one - see {@link Labels#appendDynamicLabels}.
+   */
+  private List<String> resolveLabels(final SetClause.SetItem item, final Result result) {
+    if (!item.hasLabelExpressions())
+      return item.getLabels();
+
+    final List<String> resolved = new ArrayList<>(item.getLabels().size() + item.getLabelExpressions().size());
+    resolved.addAll(item.getLabels());
+    for (final Expression labelExpression : item.getLabelExpressions())
+      Labels.appendDynamicLabels(resolved, evaluator.evaluate(labelExpression, result, context), "SET");
+    return resolved;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static List<String> asLabelList(final Object value) {
+    return (List<String>) value;
+  }
+
+  private void applyLabels(final SetClause.SetItem item, final Result result,
+      final Map<RID, MutableDocument> writtenDocs, final LabelReplacements labelReplacements,
+      final List<String> labelsToAdd) {
+    final Object obj = result.getProperty(item.getVariable());
+    // #5795: reject a label write targeting a node deleted earlier in the same query instead of silently no-op'ing.
+    DeletedEntityMarker.checkNotDeleted(obj);
+    if (!(obj instanceof Vertex vertex))
+      return;
+
+    // If this vertex was already replaced on a prior row (row fanout hitting the same node), redirect to the
+    // replacement so the idempotency check below reads the current type. The per-row redirect() at the top of
+    // apply() reaches this alias too, so today this only re-confirms it; it stays because it makes the method
+    // correct on its own terms - the write target is resolved here, not assumed to have been resolved by the
+    // caller - and it costs one map lookup that is skipped entirely until a label write actually happens.
+    final Vertex prior = labelReplacements.resolve(vertex);
+    if (prior != vertex) {
+      RowAliases.propagateUpdate(result, vertex, prior);
+      vertex = prior;
+    }
+    // The RID the write is about to displace: the live one, not the one the row happened to carry.
+    final RID originalRid = vertex.getIdentity();
+
+    // The labels the new type has to be built from are the vertex's OWN labels, not every label it answers to: an
+    // inherited one comes back through the hierarchy, and naming it in the composite instead of the subtype that
+    // carries it would move the vertex out of that subtype (issue #6363). A label the vertex already answers to -
+    // its own, or one it inherits - is already present and adds nothing.
+    final DocumentType currentType = vertex.getType();
+    final List<String> allLabels = new ArrayList<>(Labels.getOwnLabels(vertex));
+    int newLabelsCount = 0;
+    for (final String label : labelsToAdd)
+      if (!currentType.instanceOf(label) && !allLabels.contains(label)) {
+        // Validated only once the label is known to be genuinely new to this vertex. A label it already answers
+        // to is filtered out above and must stay a no-op rather than an error - SET n:`~NO_LABEL~` on an
+        // already-unlabelled vertex is exactly that case (issue #6395) - and a separator-carrying label it
+        // already carries is legitimate, so only what SET adds is refused (issue #8100).
+        allLabels.add(Labels.requireUsableLabelName(label, "a label in SET"));
+        newLabelsCount++;
+      }
+
+    // Create the composite type for the combined labels
+    final String newTypeName = Labels.ensureCompositeType(context.getDatabase().getSchema(), allLabels);
+
+    // If the type hasn't changed, nothing to do (all labels already present)
+    if (vertex.getTypeName().equals(newTypeName))
+      return;
+
+    // Rewrite the vertex under the composite type: the record moves, and the replacement is recorded so this row and
+    // every later one follow it.
+    labelReplacements.replace(vertex, newTypeName);
+    if (newLabelsCount > 0)
+      context.getStatistics().addLabelsAdded(newLabelsCount);
+
+    labelReplacements.redirect(result);
+    // Invalidate any property-SET state for the old RID so subsequent rows don't read stale MutableDocument entries.
+    // Combined SET n.prop+n:Label across fanout still has ordering-dependent behaviour, but this prevents outright
+    // stale reads.
+    writtenDocs.remove(originalRid);
+  }
+
+  /**
+   * Coerces a right-hand-side value to its stored Java type and rejects the ones a property cannot hold. Every write
+   * goes through here, so {@code SET n = {x: {y: 1}}} is refused exactly like the {@code SET n.x = {y: 1}} that Neo4j
+   * refuses with "Property values can only be of primitive types or arrays thereof" - the map forms used to be the
+   * way around the check. Every call is made in phase 1, so the clause is refused as a whole rather than halfway
+   * through. {@link CreateStep} and {@link MergeStep}'s creation branch apply the same check through
+   * {@link CypherValues#coerceAndValidatePropertyValue} (issue #7629), so a map property value is refused the same
+   * way whichever clause writes it.
+   */
+  private static Object coerceAndValidate(final Object value, final String propertyName, final Object valueOrigin) {
+    return CypherValues.coerceAndValidatePropertyValue(value, propertyName, valueOrigin);
+  }
+}

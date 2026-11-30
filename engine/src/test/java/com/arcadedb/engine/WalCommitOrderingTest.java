@@ -222,6 +222,9 @@ class WalCommitOrderingTest {
 
       db.begin();
       db.getTransaction().setUseWAL(false);
+      // A fenced database discards queued async flushes for WAL recovery. There is no WAL here, so force the
+      // pages to disk before injecting the post-publication failure; otherwise survival depends on the flush race.
+      db.getTransaction().setAsyncFlush(false);
       final MutableDocument held = db.newDocument("Doc").set("v", 1);
       held.save();
       final TransactionContext tx = (TransactionContext) db.getTransaction();
@@ -234,11 +237,13 @@ class WalCommitOrderingTest {
       assertThat(((LocalDatabase) db).isFencedForRecovery())
           .as("a failure past the start of the publication fences, WAL or not (#10768)").isTrue();
       assertThat(held.getIdentity()).as("the published record keeps its identity: a retry must not insert it again").isNotNull();
+      final RID publishedRid = held.getIdentity();
 
       // A reopen lifts the fence, and the database keeps working.
       db.close();
       db = (DatabaseInternal) factory.open();
       final DatabaseInternal reopened = db;
+      assertThat(reopened.lookupByRID(publishedRid, true).asDocument().getInteger("v")).isEqualTo(1);
       reopened.transaction(() -> reopened.newDocument("Doc").set("v", 2).save());
       assertThat(reopened.countType("Doc", false)).isEqualTo(2);
     } finally {
