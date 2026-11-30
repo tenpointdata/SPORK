@@ -6,6 +6,7 @@
 #   benchmarks/bin/retrieval-bench.sh embedded   [-Darcadedb.retrievalBench.mode=warm|cold|profile] ...
 #   benchmarks/bin/retrieval-bench.sh http       [-Darcadedb.retrievalBench.threads=1,8,32] ...
 #   benchmarks/bin/retrieval-bench.sh fixed      # same 50 parameter sets per query as orientdb-bench.sh fixed, best of 3
+#   benchmarks/bin/retrieval-bench.sh cpucost  # CPU and allocation cost per query
 #   benchmarks/bin/retrieval-bench.sh jfr <recording.jfr> [topN]
 #   benchmarks/bin/retrieval-bench.sh all        # generate (skipped when the dataset is there) + warm + cold + http, 1 and 8
 #                                                # clients, short windows: the under-20-minutes-at-5M run
@@ -50,6 +51,7 @@ case "$STAGE" in
   fixed)    run EmbeddedRetrievalBenchmark -Darcadedb.retrievalBench.mode=fixed "$@" ;;
   http)     run HttpRetrievalBenchmark "$@" ;;
   explain)  run ExplainPlans "$@" ;;
+  cpucost)  run CpuCostBenchmark "$@" ;;
   jfr)      run JfrTopFrames "$@" ;;
   all)
     # Later -D flags win in the JVM, so anything passed on the command line overrides these defaults
@@ -69,5 +71,5 @@ case "$STAGE" in
     run EmbeddedRetrievalBenchmark -Darcadedb.retrievalBench.mode=profile "$@"
     run ExplainPlans "$@"
     ;;
-  *) echo "unknown stage '$STAGE' (generate|embedded|fixed|http|explain|jfr|all|full)" >&2; exit 2 ;;
+  *) echo "unknown stage '$STAGE' (generate|embedded|fixed|http|explain|cpucost|jfr|all|full)" >&2; exit 2 ;;
 esac

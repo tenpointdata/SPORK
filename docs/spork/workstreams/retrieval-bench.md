@@ -21,15 +21,16 @@ the server). A module also gives the JMH forks a clean classpath (`target/runtim
 and the run script puts it after `target/classes`), keeps the generator reusable by other workstreams, and is picked up
 automatically by `HardcodedTestServerPortsTest` (no hand-picked ports: the server binds the default 2480-2489 range and the
 clients read the port back) and by the `benchmark-tests.yml` lane (`-Dgroups=benchmark -Dsurefire.includes=**/*Benchmark.java`).
-Its ordinary unit tests (`*Test`, 18 of them, under 10 s) run in the default lane; they generate a 3,000-record dataset and
-check the generator's shape, every query's result shape embedded, and HTTP parity between JSON and NDJSON.
+Its ordinary unit tests (`*Test`, 25 of them, under 10 s) run in the default lane; they generate a 3,000-record dataset and
+check the generator's shape, every query's result shape embedded, HTTP parity between JSON and NDJSON, and the CPU-cost
+mode on every query.
 
 ## Layout
 
 ```
 benchmarks/
   pom.xml                                   arcadedb-engine, arcadedb-server, JMH (GPLv2+CPE, already in ATTRIBUTIONS.md)
-  bin/retrieval-bench.sh                    driver: generate | embedded | http | explain | jfr | all | full
+  bin/retrieval-bench.sh                    driver: generate | embedded | http | explain | cpucost | jfr | all | full
   bin/logging.properties                    quiet JUL for runs
   src/main/java/com/arcadedb/benchmarks/retrieval/
     ReconDomain                             constants and pure functions: pools, keys, cities, vocabulary, style centroids
@@ -43,9 +44,11 @@ benchmarks/
     BenchServer, HttpQueryClient            server bootstrap on the dataset root; the client
     JfrTopFrames                            .jfr -> top-frame tables (main)
     ExplainPlans                            EXPLAIN of every query against a dataset (main)
+    CpuCostBenchmark                        CPU time and allocation per query, one thread: the contention-robust A/B (main)
     LatencyStats, BenchReport, BenchProps   primitives, Markdown/JSON tables, -D knobs
   src/test/java/.../retrieval/
-    ZipfSamplerTest, LatencyStatsTest, JfrTopFramesTest, ReconDatasetTest      default lane
+    ZipfSamplerTest, LatencyStatsTest, JfrTopFramesTest, ReconDatasetTest,
+    CpuCostBenchmarkTest                                                       default lane
     RetrievalRegressionGateBenchmark                                           @Tag("benchmark") lane
   src/test/resources/retrieval-baselines.json                                  committed gate baselines
 ```
@@ -139,6 +142,71 @@ Knobs: `root` (dataset root, default `target/retrieval-bench/<records>`), `recor
 `measureSeconds`, `formats`, `forkHeap` (JMH forks, default 12g), `profileQueries`/`profileThreads`/`profileSeconds`/`profileTop`,
 `mode`. The driver JVM heap is `RETRIEVAL_BENCH_HEAP` (default 16g, ZGC); `RETRIEVAL_BENCH_REBUILD=0` skips the Maven build.
 The build is always `-pl benchmarks -am`: without `-am` the classpath file points at `~/.m2` jars that may predate your edits.
+
+### CPU cost per query (contention-robust A/B)
+
+Why this mode exists: latency is what Recon feels, but on a shared machine it measures the neighbours as much as the engine.
+Another process taking six cores stretches every percentile, and it does so differently for each query (a query the engine
+fans out to its own pools loses more than a single-threaded one), so a latency A/B between two engine builds is only
+meaningful in a quiet window (`target/gated/gated-ab.sh` waits for one). The work a query does is much less sensitive: the
+CPU time it burns and the bytes it allocates are close to properties of the engine build, the dataset and the parameters,
+whatever else the machine is doing. The `cpucost` stage measures that, so an A/B can run on a busy machine and still say
+which build does less work per query.
+
+```bash
+RETRIEVAL_BENCH_REBUILD=0 benchmarks/bin/retrieval-bench.sh cpucost -Darcadedb.retrievalBench.engineLabel=A-1
+```
+
+One query thread, one query at a time, against an existing dataset (nothing is written to it). For each query: `cpuWarmup`
+(50) executions over their own parameters, which warm the JIT, then `cpuMeasured` (300) executions over the measured
+parameter list, twice. ArcadeDB's page cache starts empty in every JVM and the warm-up touches other identifiers and records
+than the measured draws, so the first pass loads the pages the measured parameters touch (`PaginatedComponentFile.read`
+allocates a page buffer per miss): its CPU and allocation count page loading, and fall as the cache fills. The second pass
+over the very same parameters finds them cached and is the headline. The first pass is reported in a table of its own at the
+end of the Markdown (`firstPass` in the JSON), so the I/O share stays visible: first pass minus second pass is roughly the
+cost of page loading. `cpuPrewarm=false` skips it and measures one cold pass. A `jitMs` near 0 cannot detect any of this:
+page loading is not JIT work. The parameters are drawn before the measured loop by
+`QueryMix.ParamSampler`, one sampler per query seeded from `cpuSeed` (7919) and the query id, so both harness versions, any
+query selection and any order see the same parameter sequence (and `vectorKnn20Ivf` sees exactly `vectorKnn20`'s vectors).
+The measured loop allocates nothing but what the query does. Per execution it records:
+
+- wall time;
+- process CPU time (`com.sun.management.OperatingSystemMXBean.getProcessCpuTime`): includes the work the engine forks to its
+  own pools (parallel vector search, parallel scans), which the query thread's CPU does not see;
+- the query thread's CPU time (`ThreadMXBean.getCurrentThreadCpuTime`) and the difference ("off-thread CPU");
+- the query thread's allocated bytes (`getCurrentThreadAllocatedBytes`);
+- the JVM-wide allocated bytes (`getTotalThreadAllocatedBytes`, JDK 21: every thread, the engine's pools included;
+  `cpuJvmAlloc=false` skips it);
+- the rows returned (every row drained, as the embedded leg does).
+
+It writes median, p90, p99 and mean of each metric with N, the GC events and JIT milliseconds of each query's measured
+block, the load average before and after, and the JVM arguments, to
+`<results>/cpucost-<engineLabel>-<records>[-ivf]-<cpuRun>.json` and `.md`. `cpuRun` defaults to the UTC start time
+(`20261104T170509Z`), so every leg gets its own files even when two share a label, and the files are created new: a run
+whose files already exist fails rather than replacing them. The first row, `(overhead)`, is the same reads around no query: subtract it mentally from the sub-0.1 ms queries.
+`rows/q` and the JSON's `rowsTotal` should be identical between A and B for every exact query, since the parameters are;
+a difference there means the builds answer differently, not that one is faster.
+
+Caveats, in the order they matter:
+
+- Process CPU includes GC (ZGC's concurrent threads), the JIT compiler and every other JVM thread, not only the engine's
+  pools. That is why the stage runs a single query thread and reports thread CPU next to process CPU: thread CPU is the
+  clean number for a query that does not fan out, process CPU the only one that sees the fan-out. A query whose `jitMs` is
+  not near 0 was not warm: raise `cpuWarmup`. Allocation drives GC, so compare `JVM alloc` before blaming the engine for a
+  process-CPU difference.
+- CPU time is not immune to contention. A busy machine evicts caches and shares SMT/core resources, so the same work costs
+  more cycles; expect a few percent to a few tens of percent of inflation depending on how hot the neighbours are, and not
+  the same inflation from minute to minute. Interleave A and B (A, B, A, B, not A, A, B, B) and repeat each leg two or three
+  times; trust a difference that holds across the repeats, and read the load-average columns of each file.
+- Wall time is recorded for completeness; on a busy machine it is the least trustworthy column of the table.
+
+Knobs: `root`, `results`, `queries` (default the nine queries both harness versions share), `cpuWarmup`, `cpuMeasured`,
+`cpuPrewarm` (true), `cpuSeed`, `cpuJvmAlloc`, `cpuRun` (default the UTC start time), `engineLabel` (default `arcadedb`; it
+names the output files, so give every leg its own label: `A-upstream-1`, `B-main-1`, `A-upstream-2`, `B-main-2`).
+
+Do not run this benchmark alongside a gated latency measurement: it competes for CPU and can invalidate that measurement.
+Use a separate dataset root for concurrent runs to avoid database locks. This version refuses `ivf=true`; it measures the
+nine common queries against the standard dataset.
 
 Cold runs: a JMH fork is a fresh JVM with an empty ArcadeDB page cache and an unloaded vector graph. The OS file cache is
 not dropped by the harness (macOS needs `sudo purge`, Linux `echo 3 > /proc/sys/vm/drop_caches`); run that first for a
