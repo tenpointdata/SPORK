@@ -23,7 +23,6 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.database.Record;
 import com.arcadedb.database.RecordEventsRegistry;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.CommandSQLParsingException;
@@ -32,11 +31,13 @@ import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
-import com.arcadedb.index.ivfvector.LSMIVFVectorIndex;
 import com.arcadedb.index.vector.GroupAdmissionState;
+import com.arcadedb.index.ivfvector.LSMIVFVectorIndex;
 import com.arcadedb.index.vector.GroupedTopUpPlanner;
 import com.arcadedb.index.vector.LSMVectorIndex;
+import com.arcadedb.index.vector.NeighborMerge;
 import com.arcadedb.index.vector.VectorQuantizationType;
+import com.arcadedb.index.vector.VectorSearchPool;
 import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -69,9 +70,8 @@ import java.util.Set;
 public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
   public static final String NAME = "vector.neighbors";
 
-  private static final Set<String> OPTIONS = Set.of("efSearch", "filter", "where", "groupBy", "groupSize", "maxDistance",
-      "rerank",
-      "nprobe");
+  private static final Set<String> OPTIONS = Set.of("efSearch", "filter", "where", "selection", "groupBy", "groupSize",
+      "maxDistance", "rerank", "nprobe");
 
   // Hard cap on the candidate pool the index is asked to materialize when grouping is enabled.
   // Prevents memory exhaustion on pathological combinations of `k` and `groupSize` (e.g. k=1000,
@@ -107,8 +107,10 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
     //   - a number: efSearch (backward-compatible positional form)
     //   - a map: options {efSearch, filter, where, groupBy, groupSize, maxDistance, rerank}
     int efSearch = -1;
-    int nprobe = -1;
     int rerank = -1;
+    // `nprobe` is the number of posting lists an LSM_IVF_VECTOR index scans; absent is the default of the index. Ignored by
+    // the graph-based LSM_VECTOR index
+    int nprobe = -1;
     Set<RID> allowedRIDs = null;
     String groupBy = null;
     int groupSize = 1;
@@ -122,13 +124,12 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
         // index scores again on the stored vectors after walking its graph on its codes: absent is the default of the index,
         // 0 keeps the PQ scores
         rerank = opts.getInt("rerank", -1);
-        // `nprobe` is the number of posting lists an LSM_IVF_VECTOR index probes; absent is the default of the index
+        if (opts.get("rerank") != null && rerank < 0)
+          throw new CommandSQLParsingException(NAME + " rerank must be >= 0, got " + rerank);
         nprobe = opts.getInt("nprobe", -1);
         if (opts.get("nprobe") != null && nprobe < 1)
           throw new CommandSQLParsingException(NAME + " nprobe must be >= 1, got " + nprobe);
-        if (opts.get("rerank") != null && rerank < 0)
-          throw new CommandSQLParsingException(NAME + " rerank must be >= 0, got " + rerank);
-        allowedRIDs = parsePreFilter(opts.getList("filter"), opts.get("where"), NAME, context);
+        allowedRIDs = parsePreFilter(opts.getList("filter"), opts.get("where"), opts.getString("selection", null), NAME, context);
         groupBy = opts.getString("groupBy", null);
         groupSize = opts.getInt("groupSize", 1);
         if (groupSize < 1)
@@ -163,12 +164,12 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
       // so a name that is an index is not a logical one, and the walk of the types is paid only by a name that is not
       final List<TypeIndex> logical = schema.existsIndex(indexSpec) ? null : MultiTypeIndexes.resolve(schema, indexSpec);
       if (logical != null)
-        return executeWithLogicalIndex(indexSpec, logical, key, limit, efSearch, nprobe, rerank, allowedRIDs, groupBy, groupSize,
+        return executeWithLogicalIndex(indexSpec, logical, key, limit, efSearch, rerank, nprobe, allowedRIDs, groupBy, groupSize,
             maxDistance, context);
 
       final Index directIndex = schema.getIndexByName(indexSpec);
       if (directIndex instanceof TypeIndex typeIndex) {
-        return executeWithTypeIndex(typeIndex, null, key, limit, efSearch, nprobe, rerank, allowedRIDs, groupBy, groupSize, maxDistance,
+        return executeWithTypeIndex(typeIndex, null, key, limit, efSearch, rerank, nprobe, allowedRIDs, groupBy, groupSize, maxDistance,
             context);
       }
       throw new CommandSQLParsingException(
@@ -201,12 +202,12 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
     // results consistent with the WHERE.
     allowedBucketIds = narrowAllowedBucketIdsByPartitionHint(allowedBucketIds, specifiedTypeName, context);
 
-    return executeWithTypeIndex(typeIndex, allowedBucketIds, key, limit, efSearch, nprobe, rerank, allowedRIDs, groupBy, groupSize,
+    return executeWithTypeIndex(typeIndex, allowedBucketIds, key, limit, efSearch, rerank, nprobe, allowedRIDs, groupBy, groupSize,
         maxDistance, context);
   }
 
   private Object executeWithLogicalIndex(final String name, final List<TypeIndex> members, final Object key, final int limit,
-      final int efSearch, final int nprobe, final int rerank, final Set<RID> allowedRIDs, final String groupBy, final int groupSize,
+      final int efSearch, final int rerank, final int nprobe, final Set<RID> allowedRIDs, final String groupBy, final int groupSize,
       final float maxDistance, final CommandContext context) {
     final List<LSMVectorIndex> vectorIndexes = new ArrayList<>();
     final List<LSMIVFVectorIndex> ivfIndexes = new ArrayList<>();
@@ -214,21 +215,24 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
       final var bucketIndexes = member.getIndexesOnBuckets();
       if (bucketIndexes == null || bucketIndexes.length == 0)
         throw new CommandSQLParsingException("Index '" + member.getName() + "' has no bucket indexes");
-      ivfIndexes.addAll(VectorUtils.collectSubIndexesOnce(bucketIndexes, LSMIVFVectorIndex.class, null));
-      if (!ivfIndexes.isEmpty())
-        continue;
+      // Every member is checked on its own: an IVF member must not let a later member skip the check, or hide the graph members
+      final List<LSMIVFVectorIndex> memberIVFIndexes = VectorUtils.collectSubIndexesOnce(bucketIndexes, LSMIVFVectorIndex.class, null);
       final List<LSMVectorIndex> memberIndexes = VectorUtils.collectSubIndexesOnce(bucketIndexes, LSMVectorIndex.class, null);
-      if (memberIndexes.isEmpty())
+      if (memberIVFIndexes.isEmpty() && memberIndexes.isEmpty())
         throw new CommandSQLParsingException("Index '" + member.getName() + "' is not a vector index");
+      ivfIndexes.addAll(memberIVFIndexes);
       vectorIndexes.addAll(memberIndexes);
     }
+    // The two kinds answer distances on different scales (an IVF code proxy against the graph's similarity score): no merge of them
+    if (!ivfIndexes.isEmpty() && !vectorIndexes.isEmpty())
+      throw new CommandSQLParsingException("Index '" + name
+          + "' mixes LSM_VECTOR and LSM_IVF_VECTOR members, whose distances cannot be merged: query each type's index on its own");
     // A filter that matched nothing is not "no filter" (issue #8959)
     if (allowedRIDs != null && allowedRIDs.isEmpty())
       return new ArrayList<>(0);
 
     if (!ivfIndexes.isEmpty())
-      return executeWithIVFIndexes(ivfIndexes, key, limit, nprobe > 0 ? nprobe : efSearch, rerank, allowedRIDs, groupBy, maxDistance, context);
-
+      return executeWithIVFIndexes(ivfIndexes, key, limit, nprobe, rerank, allowedRIDs, groupBy, maxDistance, context);
     if (vectorIndexes.isEmpty())
       throw new CommandSQLParsingException("Index '" + name + "' has no vector index left");
 
@@ -237,20 +241,20 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
   }
 
   private Object executeWithTypeIndex(final TypeIndex typeIndex, final IntHashSet allowedBucketIds, final Object key,
-      final int limit, final int efSearch, final int nprobe, final int rerank, final Set<RID> allowedRIDs, final String groupBy,
+      final int limit, final int efSearch, final int rerank, final int nprobe, final Set<RID> allowedRIDs, final String groupBy,
       final int groupSize, final float maxDistance, final CommandContext context) {
     final var bucketIndexes = typeIndex.getIndexesOnBuckets();
     if (bucketIndexes == null || bucketIndexes.length == 0) {
       throw new CommandSQLParsingException("Index '" + typeIndex.getName() + "' has no bucket indexes");
     }
 
-    // An LSM_IVF_VECTOR index answers through its own scan; the positional 4th argument is its nprobe
+    // An LSM_IVF_VECTOR index answers from its posting lists; dispatched on the index type, with the same options
     final List<LSMIVFVectorIndex> ivfIndexes = VectorUtils.collectSubIndexesOnce(bucketIndexes, LSMIVFVectorIndex.class,
         allowedBucketIds == null ? null : allowedBucketIds::contains);
     if (!ivfIndexes.isEmpty()) {
       if (allowedRIDs != null && allowedRIDs.isEmpty())
         return new ArrayList<>(0);
-      return executeWithIVFIndexes(ivfIndexes, key, limit, nprobe > 0 ? nprobe : efSearch, rerank, allowedRIDs, groupBy, maxDistance, context);
+      return executeWithIVFIndexes(ivfIndexes, key, limit, nprobe, rerank, allowedRIDs, groupBy, maxDistance, context);
     }
 
     // Filter bucket indexes if a specific type was requested, and visit each sub-index at most once. See
@@ -277,9 +281,8 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
   }
 
   /**
-   * The {@code LSM_IVF_VECTOR} path: each bucket index probes its postings and reranks, the answers merge by distance. The
-   * same rows as the dense path ({@link ScoredRecordRow} with a {@code distance}), so a caller does not see which index type
-   * serves it. {@code groupBy} is not supported by the IVF spike.
+   * The IVF path: each bucket index scans its {@code nprobe} posting lists and answers its {@code limit} nearest, the answers
+   * are merged by distance and the records read. No {@code groupBy}: the posting scan has no group-aware budget yet.
    */
   private Object executeWithIVFIndexes(final List<LSMIVFVectorIndex> ivfIndexes, final Object key, final int limit, final int nprobe,
       final int rerank, final Set<RID> allowedRIDs, final String groupBy, final float maxDistance, final CommandContext context) {
@@ -291,41 +294,31 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
     } catch (final IllegalArgumentException e) {
       throw new CommandSQLParsingException("Unsupported query vector type: " + key.getClass().getSimpleName());
     }
+    if (queryVector == null)
+      throw new CommandSQLParsingException("Unsupported query vector type: " + key.getClass().getSimpleName());
+
+    final List<Pair<RID, Float>> allNeighbors = new ArrayList<>();
+    for (final LSMIVFVectorIndex index : ivfIndexes)
+      allNeighbors.addAll(index.findNeighbors(queryVector, limit, nprobe, rerank, allowedRIDs));
+    allNeighbors.sort(Comparator.comparing(Pair::getSecond));
 
     final BasicDatabase db = context.getDatabase();
-    return VectorUtils.searchWithStaleTopUp(limit, (fetchK, staleSkipped, saturated) -> {
-      final List<Pair<RID, Float>> allNeighbors = new ArrayList<>();
-      for (final LSMIVFVectorIndex index : ivfIndexes) {
-        final List<Pair<RID, Float>> neighbors = index.findNeighbors(queryVector, fetchK, nprobe, rerank, allowedRIDs);
-        allNeighbors.addAll(neighbors);
-        if (neighbors.size() >= fetchK)
-          saturated[0] = true;
+    final ArrayList<Object> result = new ArrayList<>(Math.min(limit, allNeighbors.size()));
+    final RidHashSet emitted = new RidHashSet(Math.min(limit, allNeighbors.size()));
+    for (final Pair<RID, Float> neighbor : allNeighbors) {
+      if (result.size() >= limit || neighbor.getSecond() > maxDistance)
+        break;
+      if (!emitted.add(neighbor.getFirst()))
+        continue;
+      final Document record;
+      try {
+        record = (Document) db.lookupByRID(neighbor.getFirst(), true);
+      } catch (final RecordNotFoundException e) {
+        continue;
       }
-      allNeighbors.sort(Comparator.comparing(Pair::getSecond));
-
-      final ArrayList<Object> result = new ArrayList<>();
-      final RidHashSet emitted = new RidHashSet(Math.min(limit, allNeighbors.size()));
-      for (final Pair<RID, Float> neighbor : allNeighbors) {
-        if (result.size() >= limit || neighbor.getSecond() > maxDistance)
-          break;
-        final RID rid = neighbor.getFirst();
-        if (!emitted.add(rid))
-          continue;
-        final Record record;
-        try {
-          record = db.lookupByRID(rid, true);
-        } catch (final RecordNotFoundException e) {
-          staleSkipped[0]++;
-          continue;
-        }
-        if (!(record instanceof Document document)) {
-          staleSkipped[0]++;
-          continue;
-        }
-        result.add(new ScoredRecordRow(document, "distance", neighbor.getSecond()));
-      }
-      return result;
-    });
+      result.add(new ScoredRecordRow(record, "distance", neighbor.getSecond()));
+    }
+    return result;
   }
 
   /**
@@ -414,20 +407,20 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
     // Per-bucket fetch cap. The non-grouped path asks each bucket for {@code fetchK} candidates; the grouped path uses
     // {@code fetchK} as the distinct-group budget on each bucket (with {@code fetchGroupSize} members each) and relies on
     // the SQL-layer global GroupAdmissionState to reduce cross-bucket overlap.
-    final List<Pair<RID, Float>> allNeighbors = new ArrayList<>();
+    //
+    // The buckets are searched in parallel when a worker reads what this thread reads, and one after the other otherwise
+    // (VectorSearchPool); the answers come back in index order either way, so everything below is unchanged by it.
+    final List<List<Pair<RID, Float>>> perIndex = VectorSearchPool.searchAll(vectorIndexes, groupBy == null ?
+        // A PRODUCT index walks its graph on the PQ codes and scores only the best candidates on the stored vectors, as BINARY
+        // does (issue #10514); `rerank` absent is the rerankOversample of the index
+        lsmIndex -> lsmIndex.findNeighbors(queryVector, fetchK, efSearch, rerank, allowedRIDs, guard) :
+        lsmIndex -> lsmIndex.findNeighborsFromVectorGrouped(queryVector, fetchK, fetchGroupSize, efSearch, allowedRIDs,
+            groupKeyResolver, guard));
+    final List<List<Pair<RID, Float>>> sources = new ArrayList<>(perIndex);
 
     final GroupedTopUpPlanner planner =
         groupBy != null && vectorIndexes.size() > 1 ? new GroupedTopUpPlanner(fetchK, fetchGroupSize) : null;
-    for (final LSMVectorIndex lsmIndex : vectorIndexes) {
-      final List<Pair<RID, Float>> neighbors;
-      if (groupBy == null)
-        // A PRODUCT index walks its graph on the PQ codes and scores only the best candidates on the stored vectors, as BINARY
-        // does (issue #10514); `rerank` absent is the rerankOversample of the index
-        neighbors = lsmIndex.findNeighbors(queryVector, fetchK, efSearch, rerank, allowedRIDs, guard);
-      else
-        neighbors = lsmIndex.findNeighborsFromVectorGrouped(queryVector, fetchK, fetchGroupSize, efSearch, allowedRIDs,
-            groupKeyResolver, guard);
-      allNeighbors.addAll(neighbors);
+    for (final List<Pair<RID, Float>> neighbors : perIndex) {
       if (saturated != null && neighbors.size() >= fetchK)
         saturated[0] = true;
       if (planner != null) {
@@ -450,12 +443,13 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
     // and beyond what distance nothing they hold could matter; it asks none in the common case.
     if (planner != null)
       for (final GroupedTopUpPlanner.TopUp topUp : planner.plan())
-        allNeighbors.addAll(vectorIndexes.get(topUp.source())
+        sources.add(vectorIndexes.get(topUp.source())
             .findNeighborsFromVectorForGroups(queryVector, topUp.groupKeys(), fetchGroupSize, efSearch, allowedRIDs,
                 groupKeyResolver, -topUp.floor(), guard));
 
-    // Sort by distance (ascending - closer is better for similarity search)
-    allNeighbors.sort(Comparator.comparing(Pair::getSecond));
+    // Read by distance (ascending - closer is better for similarity search): the merge of the sorted per-index answers is
+    // the stable sort of their concatenation, without sorting it
+    final NeighborMerge allNeighbors = NeighborMerge.of(sources);
 
     final ArrayList<Object> result = new ArrayList<>();
     final GroupAdmissionState groups = groupBy != null ? new GroupAdmissionState(limit, groupSize) : null;

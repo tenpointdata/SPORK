@@ -21,37 +21,28 @@ package com.arcadedb.index.ivfvector;
 import java.util.Locale;
 
 /**
- * The code the top {@code k * rerankOversample} candidates of a scan are scored AGAIN with before the answer is cut to
- * {@code k}. {@link #INT8} stores one byte per dimension plus a scale next to the scan code; {@link #NONE} answers the
- * scan scores as they are (HAMMING forces it: the scan is exact there).
+ * The code a search scores the survivors of the scan pass on, kept beside the scan code in the same posting page the scan has
+ * already read, so the rerank costs no further I/O.
+ * <ul>
+ *   <li>{@link #INT8}: a signed byte per dimension of the vector plus a per-vector scale ({@code dims + 4} bytes)</li>
+ *   <li>{@link #INT4}: four bits per dimension of the RESIDUAL of the vector against the centroid of its list, plus a scale and
+ *   one correction float ({@code ceil(dims / 2) + 8} bytes, a quarter of the INT8 bytes at the same width once the scan code
+ *   is counted out). The residual is a fraction of the vector's magnitude on clustered data, so the same 16 levels resolve
+ *   it several times finer than a code of the vector itself, and the query side stays in floats (asymmetric distance)</li>
+ *   <li>{@link #NONE}: the scan distances as they are (the only choice for HAMMING)</li>
+ * </ul>
  */
 public enum IVFRerankCode {
-  INT8((byte) 0), NONE((byte) 1);
+  // Ordinals are persisted in the header page: append, never reorder
+  INT8, NONE, INT4;
 
-  private final byte code;
-
-  IVFRerankCode(final byte code) {
-    this.code = code;
-  }
-
-  public byte code() {
-    return code;
-  }
-
-  public static IVFRerankCode fromCode(final byte code) {
-    for (final IVFRerankCode s : values())
-      if (s.code == code)
-        return s;
-    throw new IllegalArgumentException("Unknown IVF rerank code: " + code);
-  }
-
-  public static IVFRerankCode parse(final String value) {
-    if (value == null)
-      return INT8;
+  public static IVFRerankCode parse(final String name) {
+    if (name == null)
+      throw new IllegalArgumentException("rerankCode is null. Supported values: INT8, INT4, NONE");
     try {
-      return valueOf(value.trim().toUpperCase(Locale.ROOT));
+      return valueOf(name.trim().toUpperCase(Locale.ROOT));
     } catch (final IllegalArgumentException e) {
-      throw new IllegalArgumentException("Invalid LSM_IVF_VECTOR rerankCode: '" + value + "'. Supported values: INT8, NONE");
+      throw new IllegalArgumentException("Invalid rerankCode: " + name + ". Supported values: INT8, INT4, NONE");
     }
   }
 }

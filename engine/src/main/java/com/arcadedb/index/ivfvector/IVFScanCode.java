@@ -21,45 +21,26 @@ package com.arcadedb.index.ivfvector;
 import java.util.Locale;
 
 /**
- * The code a posting entry of a {@code LSM_IVF_VECTOR} index is SCANNED with: every entry of every probed posting pays
- * one comparison on this code, so it is the smallest one the similarity tolerates.
+ * The code every posting entry carries for the first pass of a search: the code the scan computes its approximate
+ * distance on, over whole posting pages, before the survivors are reranked.
  * <ul>
- *   <li>{@link #BINARY}: one bit per dimension, the sign of the centered component; Hamming distance via
- *   {@code Long.bitCount}. 32 bytes for 256 dimensions.</li>
- *   <li>{@link #INT8}: one byte per dimension plus a per-vector scale; scored against the float query directly. With
- *   this scan code a rerank code is redundant and not stored.</li>
- *   <li>{@link #PRODUCT}: product quantization, reserved. Not implemented by the spike: creating an index with it is
- *   refused with a message saying so.</li>
+ *   <li>{@link #BINARY}: one bit per dimension (the sign against the per-dimension threshold learned with the centroids),
+ *   scored by Hamming distance on 64-bit words: 32 bytes for a 256-d vector, the cheapest scan there is</li>
+ *   <li>{@link #INT8}: one signed byte per dimension plus a per-vector scale, scored by an integer dot product</li>
+ *   <li>{@link #PRODUCT}: product quantization codes. Accepted by the parser, NOT implemented by this spike: the index
+ *   refuses it at creation</li>
  * </ul>
  */
 public enum IVFScanCode {
-  BINARY((byte) 0), INT8((byte) 1), PRODUCT((byte) 2);
+  BINARY, INT8, PRODUCT;
 
-  private final byte code;
-
-  IVFScanCode(final byte code) {
-    this.code = code;
-  }
-
-  public byte code() {
-    return code;
-  }
-
-  public static IVFScanCode fromCode(final byte code) {
-    for (final IVFScanCode s : values())
-      if (s.code == code)
-        return s;
-    throw new IllegalArgumentException("Unknown IVF scan code: " + code);
-  }
-
-  public static IVFScanCode parse(final String value) {
-    if (value == null)
-      return BINARY;
+  public static IVFScanCode parse(final String name) {
+    if (name == null)
+      throw new IllegalArgumentException("scanCode is null. Supported values: BINARY, INT8, PRODUCT");
     try {
-      return valueOf(value.trim().toUpperCase(Locale.ROOT));
+      return valueOf(name.trim().toUpperCase(Locale.ROOT));
     } catch (final IllegalArgumentException e) {
-      throw new IllegalArgumentException(
-          "Invalid LSM_IVF_VECTOR scanCode: '" + value + "'. Supported values: BINARY, INT8, PRODUCT");
+      throw new IllegalArgumentException("Invalid scanCode: " + name + ". Supported values: BINARY, INT8, PRODUCT");
     }
   }
 }

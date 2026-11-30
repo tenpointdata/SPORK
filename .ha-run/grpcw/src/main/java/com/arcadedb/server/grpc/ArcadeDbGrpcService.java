@@ -1,0 +1,7258 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.server.grpc;
+
+import com.arcadedb.ContextConfiguration;
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
+import com.arcadedb.query.sql.parser.Identifier;
+import com.arcadedb.query.sql.parser.MatchStatement;
+import com.arcadedb.query.sql.parser.OrderBy;
+import com.arcadedb.query.sql.parser.SelectStatement;
+import com.arcadedb.query.sql.parser.Statement;
+import com.arcadedb.database.BaseDocument;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.ProtocolContext;
+import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.IsolationLevels;
+import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.MutableEmbeddedDocument;
+import com.arcadedb.database.RID;
+import com.arcadedb.database.Record;
+import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.timeseries.AggregationMetrics;
+import com.arcadedb.engine.timeseries.AggregationType;
+import com.arcadedb.engine.timeseries.ColumnDefinition;
+import com.arcadedb.engine.timeseries.LineProtocolParser.Sample;
+import com.arcadedb.engine.timeseries.MultiColumnAggregationRequest;
+import com.arcadedb.engine.timeseries.MultiColumnAggregationResult;
+import com.arcadedb.engine.timeseries.TagFilter;
+import com.arcadedb.engine.timeseries.TimeBucketGrid;
+import com.arcadedb.engine.timeseries.TimeSeriesEngine;
+import com.arcadedb.engine.timeseries.TimeSeriesGateway;
+import com.arcadedb.engine.timeseries.TimeSeriesGateway.TypeResolution;
+import com.arcadedb.engine.timeseries.TimeSeriesGateway.WriteReport;
+import com.arcadedb.exception.CauseChain;
+import com.arcadedb.exception.DatabaseOperationException;
+import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.ErrorCategory;
+import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.RecordVetoedException;
+import com.arcadedb.exception.SchemaException;
+import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.GraphBatch;
+import com.arcadedb.graph.MutableEdge;
+import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.RunningQueryRegistry;
+import com.arcadedb.query.sql.executor.QueryAdmissionGate;
+import com.arcadedb.query.sql.executor.QueryStatistics;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Property;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.VertexType;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityManager;
+import com.arcadedb.serializer.JsonSerializer;
+import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.HAServerPlugin;
+import com.arcadedb.server.grpc.InsertOptions.ConflictMode;
+import com.arcadedb.server.grpc.InsertOptions.TransactionMode;
+import com.arcadedb.server.grpc.ProjectionSettings.ProjectionEncoding;
+import com.arcadedb.server.monitor.QueryProfile;
+import com.arcadedb.server.monitor.ServerQueryProfiler;
+import com.arcadedb.server.monitor.TimeSeriesReadMetrics;
+import com.arcadedb.server.security.ServerSecurity;
+import com.arcadedb.server.security.ServerSecurityException;
+import com.arcadedb.server.security.ServerSecurityUser;
+import io.micrometer.core.instrument.Metrics;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+import com.google.protobuf.ByteString;
+import com.google.protobuf.Timestamp;
+import io.grpc.Context;
+import io.grpc.Metadata;
+import io.grpc.Status;
+import io.grpc.StatusException;
+import io.grpc.StatusRuntimeException;
+import io.grpc.stub.ServerCallStreamObserver;
+import io.grpc.stub.StreamObserver;
+import org.jspecify.annotations.NonNull;
+
+import com.arcadedb.utility.DateUtils;
+
+import java.io.File;
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.logging.Level;
+
+/**
+ * gRPC Service implementation for ArcadeDB
+ */
+public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImplBase {
+  /** The {@code protocol} tag every query this service runs is metered under. */
+  private static final String GRPC_PROTOCOL = GrpcProtocolContextInterceptor.GRPC_PROTOCOL;
+
+  // Pick serializer once
+  private static final JsonSerializer FAST = JsonSerializer.createJsonSerializer().setIncludeVertexEdges(false)
+      .setUseVertexEdgeSize(true)
+      .setUseCollectionSizeForEdges(true).setUseCollectionSize(false);
+
+  private static final JsonSerializer SAFE = JsonSerializer.createJsonSerializer().setIncludeVertexEdges(false)
+      .setUseVertexEdgeSize(true)
+      .setUseCollectionSizeForEdges(false).setUseCollectionSize(false);
+
+  private static final int GRAPH_BATCH_VERTEX_BUFFER = 10_000;
+
+  /**
+   * Past this many temp IDs the mapping is dropped from {@link GraphBatchResult} instead of travelling with it,
+   * and the caller is told so through {@code id_mapping_omitted} / {@code id_mapping_size}. Mirrors the HTTP
+   * endpoint's {@code MAX_ID_MAPPING_IN_RESPONSE}: a mapping of a few million vertices is both larger than the
+   * default 4 MB gRPC message limit (which would fail the whole load at the very end, after everything was
+   * committed) and larger than any caller can usefully consume in one response. Callers that need it regardless
+   * set {@code return_id_mapping=true}; callers that never need it set false and lift the ceiling entirely.
+   */
+  private static final int GRAPH_BATCH_MAX_ID_MAPPING = 10_000;
+
+  /**
+   * Ceiling on the vertex buffer a caller may ask for. The buffer is a caller-supplied list length held for the
+   * whole stream, so without a bound a single request could name a size large enough to exhaust the server's
+   * heap before sending a second chunk. The cap is far above any legitimate setting: the reason to touch this
+   * option at all is to make the buffer smaller than the 10,000 default, not larger, one buffer being one Raft
+   * entry on a replicated database.
+   */
+  private static final int GRAPH_BATCH_MAX_VERTEX_BUFFER = 1_000_000;
+
+  // Transaction management - now stores TransactionContext with executor for thread affinity
+  private final Map<String, TransactionContext> activeTransactions = new ConcurrentHashMap<>();
+
+  /**
+   * Holds transaction state including a single-thread executor to ensure all
+   * transaction operations run on the same thread (required by ArcadeDB's thread-local transactions).
+   */
+  static final class TransactionContext {
+    final Database           db;
+    // A raw ThreadPoolExecutor (not just ExecutorService) so requireTransactionStillActive's test coverage
+    // can poll getQueue().size() for deterministic finalize-races-dispatch synchronization instead of a
+    // fixed sleep (issue #6709 cycle-2 review); behaviorally identical to the previous
+    // Executors.newSingleThreadExecutor(...) call, which returns exactly this configuration wrapped.
+    final ThreadPoolExecutor executor;
+    final String             txId;
+    // Principal that opened this transaction. Bound at beginTransaction so a transaction-scoped RPC can
+    // reject any caller other than the owner. Null only when the transaction was opened on a server with
+    // security disabled (open mode), where there is no authenticated identity to bind to.
+    final String          owner;
+    final long            createdAtMs;
+    volatile long         lastAccessMs;
+    // A statement running in this transaction was terminated (issue #9689): it is rolled back, and a commit that claimed
+    // the transaction while the statement still ran - its task queued behind the statement's - must not publish anything
+    volatile boolean      terminated;
+    // The ENGINE's transaction object behind this gRPC transaction, captured once on the dedicated thread right
+    // after database.begin() (issue #8134). Its commit counter is the only witness that a statement with a
+    // BATCH boundary published part of the caller's block: LocalDatabase.begin() reuses the same context object
+    // for the next transaction and the counter is never reset, which is exactly what the HTTP handler relies on
+    // when it holds the session's TransactionContext across a request.
+    // Fully qualified because this class is itself called TransactionContext - as is the protobuf message the
+    // requests carry - so all three names meet in this file and only one of them can be the short one.
+    volatile com.arcadedb.database.TransactionContext engineTransaction;
+
+    TransactionContext(Database db, String txId, String owner) {
+      this.db = db;
+      this.txId = txId;
+      this.owner = owner;
+      this.createdAtMs = System.currentTimeMillis();
+      this.lastAccessMs = this.createdAtMs;
+      // Single-thread executor ensures all tx operations happen on the same thread. Built directly (not via
+      // Executors.newSingleThreadExecutor, which hides its ThreadPoolExecutor behind a non-tunable wrapper)
+      // so callers can inspect it, e.g. getQueue().size() in tests.
+      this.executor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(), r -> {
+        Thread t = new Thread(r, "arcadedb-tx-" + txId);
+        t.setDaemon(true);
+        return t;
+      });
+    }
+
+    /**
+     * Records that the transaction has just been used so the idle reaper does not reclaim it while a client is
+     * actively working with it.
+     */
+    void touch() {
+      this.lastAccessMs = System.currentTimeMillis();
+    }
+
+    void shutdown() {
+      executor.shutdown();
+    }
+  }
+
+  // Database connection pool
+  private final Map<String, Database> databasePool = new ConcurrentHashMap<>();
+
+  // Track highest acknowledged chunk per session for idempotency
+  private final Map<String, Long> sessionWatermark = new ConcurrentHashMap<>();
+
+  // ArcadeDB server reference (optional, for accessing existing databases)
+  private final ArcadeDBServer arcadeServer;
+
+  /** Stands in for a server that was not supplied; reads through to each setting's process-wide value. */
+  private static final ContextConfiguration EMPTY_CONFIGURATION = new ContextConfiguration();
+
+  /**
+   * This server's configuration, or an empty overlay when the service was built without one.
+   * <p>
+   * Every gRPC setting read through here is SCOPE.SERVER, so it is authoritative in the SERVER's own
+   * {@link ContextConfiguration} - which is what the server configuration file, {@code SET SERVER SETTING} and the
+   * MCP {@code set_server_setting} tool all write into. The {@link GlobalConfiguration} enum is populated by
+   * {@code readConfiguration()} alone, i.e. by a system property or an environment variable, so reading the enum
+   * directly ignored every other channel the scope advertises, silently (issue #7233).
+   */
+  ContextConfiguration serverConfiguration() {
+    return arcadeServer != null ? arcadeServer.getConfiguration() : EMPTY_CONFIGURATION;
+  }
+
+  // Database directory path
+  private final String databasePath;
+
+  // Idle reaper defaults (milliseconds). A registered transaction idle longer than maxIdle, or older than maxAge
+  // (when > 0), is rolled back and released so an abandoned client cannot leak its executor thread, open
+  // transaction and database reference forever.
+  static final long DEFAULT_TX_MAX_IDLE_MS      = 300_000L; // 5 minutes
+  static final long DEFAULT_TX_MAX_AGE_MS       = 0L;       // disabled by default
+  static final long DEFAULT_TX_REAPER_PERIOD_MS = 30_000L;  // 30 seconds
+
+  // Concurrent-transaction caps (issue #5048). Each open transaction owns a dedicated executor thread, so an
+  // unbounded number of concurrent transactions is a thread/memory-exhaustion DoS vector for an authenticated
+  // client. A non-positive value disables the corresponding bound.
+  static final int DEFAULT_MAX_CONCURRENT_TX               = 1_000;
+  static final int DEFAULT_MAX_CONCURRENT_TX_PER_PRINCIPAL = 100;
+
+  // Sentinel used as the per-principal counter key when a transaction is opened on a security-disabled server
+  // (no authenticated identity to bind to).
+  private static final String ANONYMOUS_PRINCIPAL = "";
+
+  private final long                     txMaxIdleMs;
+  private final long                     txMaxAgeMs;
+  private final ScheduledExecutorService txReaper;
+
+  private final int                            maxConcurrentTransactions;
+  private final int                            maxConcurrentTransactionsPerPrincipal;
+  private final AtomicInteger                  globalTransactionCount     = new AtomicInteger();
+  private final Map<String, AtomicInteger>     perPrincipalTransactionCount = new ConcurrentHashMap<>();
+
+  public ArcadeDbGrpcService(String databasePath, ArcadeDBServer server) {
+    this(databasePath, server, DEFAULT_TX_MAX_IDLE_MS, DEFAULT_TX_MAX_AGE_MS, DEFAULT_TX_REAPER_PERIOD_MS);
+  }
+
+  public ArcadeDbGrpcService(String databasePath, ArcadeDBServer server, final long txMaxIdleMs, final long txMaxAgeMs,
+      final long txReaperPeriodMs) {
+    this(databasePath, server, txMaxIdleMs, txMaxAgeMs, txReaperPeriodMs, DEFAULT_MAX_CONCURRENT_TX,
+        DEFAULT_MAX_CONCURRENT_TX_PER_PRINCIPAL);
+  }
+
+  public ArcadeDbGrpcService(String databasePath, ArcadeDBServer server, final long txMaxIdleMs, final long txMaxAgeMs,
+      final long txReaperPeriodMs, final int maxConcurrentTransactions, final int maxConcurrentTransactionsPerPrincipal) {
+    this.databasePath = databasePath;
+    this.arcadeServer = server;
+    this.txMaxIdleMs = txMaxIdleMs;
+    this.txMaxAgeMs = txMaxAgeMs;
+    this.maxConcurrentTransactions = maxConcurrentTransactions;
+    this.maxConcurrentTransactionsPerPrincipal = maxConcurrentTransactionsPerPrincipal;
+
+    // Start the reaper only when at least one expiry bound is active and a positive period is configured.
+    // A non-positive maxIdleMs/maxAgeMs disables that individual bound; non-positive for both (or a non-positive
+    // period) disables the reaper entirely.
+    if ((txMaxIdleMs > 0 || txMaxAgeMs > 0) && txReaperPeriodMs > 0) {
+      this.txReaper = Executors.newSingleThreadScheduledExecutor(r -> {
+        final Thread t = new Thread(r, "arcadedb-grpc-tx-reaper");
+        t.setDaemon(true);
+        return t;
+      });
+      this.txReaper.scheduleWithFixedDelay(this::reapIdleTransactions, txReaperPeriodMs, txReaperPeriodMs,
+          TimeUnit.MILLISECONDS);
+    } else {
+      this.txReaper = null;
+    }
+  }
+
+  /**
+   * Returns the active transaction count, exposed for testing and monitoring.
+   */
+  int getActiveTransactionCount() {
+    return activeTransactions.size();
+  }
+
+  /**
+   * Returns whether the idle-transaction reaper is running. Exposed for testing the configuration wiring.
+   */
+  boolean isIdleReaperActive() {
+    return txReaper != null;
+  }
+
+  /**
+   * Returns whether the idle-transaction reaper thread has actually terminated (as opposed to merely
+   * configured, or merely told to shut down). Unlike {@link #isIdleReaperActive()} - which only reflects
+   * the constructor-time decision and stays {@code true} forever once a reaper was created - this reflects
+   * live state, so it is the right check for "did {@link #close()} actually stop the background thread"
+   * (issue #6756). {@code shutdownNow()} returns as soon as shutdown is requested, so
+   * {@code isShutdown()} alone would be true well before the thread has actually stopped running; wait
+   * (briefly, bounded) for real termination instead.
+   */
+  boolean isIdleReaperShutdown() {
+    if (txReaper == null)
+      return true;
+    if (!txReaper.isShutdown())
+      return false;
+    try {
+      return txReaper.awaitTermination(2, TimeUnit.SECONDS);
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    }
+  }
+
+  /**
+   * Returns the number of open transactions currently attributed to the given principal. Exposed for testing the
+   * per-principal concurrency cap.
+   */
+  int getTransactionCountForPrincipal(final String owner) {
+    final AtomicInteger counter = perPrincipalTransactionCount.get(owner == null ? ANONYMOUS_PRINCIPAL : owner);
+    return counter == null ? 0 : counter.get();
+  }
+
+  /**
+   * Registers a synthetic transaction directly, bypassing beginTransaction's authorization and concurrency-cap
+   * machinery. Exposed for deterministically testing the finalize-races-dispatch guard (issue #6709) without a
+   * real timing race: the returned context can be finalized with {@link #finalizeTransactionForTesting} to
+   * simulate a concurrent commitTransaction/rollbackTransaction/idle-reap winning the race.
+   */
+  TransactionContext registerTransactionForTesting(final String txId) {
+    final TransactionContext txCtx = new TransactionContext(null, txId, null);
+    activeTransactions.put(txId, txCtx);
+    return txCtx;
+  }
+
+  /**
+   * Removes a transaction registered via {@link #registerTransactionForTesting} and shuts down its executor,
+   * simulating a concurrent commitTransaction/rollbackTransaction/idle-reap finalizing it. Exposed for testing
+   * issue #6709.
+   */
+  void finalizeTransactionForTesting(final String txId) {
+    final TransactionContext txCtx = activeTransactions.remove(txId);
+    if (txCtx != null)
+      txCtx.shutdown();
+  }
+
+  /**
+   * Returns the transaction context currently registered under {@code txId}, or {@code null} if none.
+   * Exposed for testing the finalize-races-dispatch guard (issue #6709) against a real, network-driven RPC:
+   * lets a test occupy a real transaction's dedicated executor with a synthetic blocking task before racing a
+   * client-issued RPC against a concurrent {@link #finalizeTransactionForTesting}.
+   */
+  TransactionContext getActiveTransactionForTesting(final String txId) {
+    return activeTransactions.get(txId);
+  }
+
+  /**
+   * Atomically reserves a slot for a new transaction against the global and per-principal caps. Returns {@code true}
+   * when both bounds admit the transaction; on rejection no counter is left incremented. A non-positive cap disables
+   * that bound. Reserving before the dedicated executor thread is created is what makes the cap effective against a
+   * beginTransaction flood: the thread is never allocated for a rejected request.
+   */
+  boolean tryReserveTransactionSlot(final String owner) {
+    final int global = globalTransactionCount.incrementAndGet();
+    if (maxConcurrentTransactions > 0 && global > maxConcurrentTransactions) {
+      globalTransactionCount.decrementAndGet();
+      return false;
+    }
+
+    // Reserve the per-principal slot under an atomic compute so admission and the counter mutation happen as one
+    // step per key; this also lets releaseTransactionSlot remove the entry at zero without racing a concurrent
+    // reserve, keeping perPrincipalTransactionCount from growing unbounded across many distinct principals.
+    // The per-principal cap does not apply to the anonymous principal (security-disabled server): a single shared
+    // identity is not a fairness boundary, so only the global cap bounds it. The count is still tracked for metrics.
+    final String key = owner == null ? ANONYMOUS_PRINCIPAL : owner;
+    final int perPrincipalCap = owner == null ? 0 : maxConcurrentTransactionsPerPrincipal;
+    final boolean[] admitted = { true };
+    perPrincipalTransactionCount.compute(key, (k, counter) -> {
+      if (counter == null)
+        return new AtomicInteger(1);
+      if (perPrincipalCap > 0 && counter.get() >= perPrincipalCap) {
+        admitted[0] = false;
+        return counter;
+      }
+      counter.incrementAndGet();
+      return counter;
+    });
+
+    if (!admitted[0]) {
+      globalTransactionCount.decrementAndGet();
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Releases a previously reserved transaction slot. Called exactly once per successful reservation when the
+   * transaction is torn down (commit, rollback, reap, or a failed begin) so the caps track live transactions. The
+   * per-principal entry is dropped when its count returns to zero so the map does not accumulate stale keys.
+   */
+  void releaseTransactionSlot(final String owner) {
+    globalTransactionCount.decrementAndGet();
+    final String key = owner == null ? ANONYMOUS_PRINCIPAL : owner;
+    perPrincipalTransactionCount.computeIfPresent(key, (k, counter) -> counter.decrementAndGet() <= 0 ? null : counter);
+  }
+
+  /**
+   * Looks up an active transaction and refreshes its last-access timestamp so that genuine activity keeps it alive.
+   * Returns {@code null} for a blank/unknown id, preserving the previous inline behaviour.
+   */
+  private TransactionContext lookupActiveTransaction(final String txId) {
+    if (txId == null || txId.isBlank())
+      return null;
+    final TransactionContext ctx = activeTransactions.get(txId);
+    if (ctx != null)
+      ctx.touch();
+    return ctx;
+  }
+
+  /**
+   * Resolves an active transaction for a transaction-scoped RPC and enforces that the caller is allowed to
+   * drive it. Returns {@code null} when no transaction id was supplied (or none is registered) so the
+   * caller falls back to the non-transactional path. When a transaction IS found the caller must pass the
+   * same authentication + per-database authorization enforced by {@link #getDatabase} and be the principal
+   * that opened it; otherwise a gRPC {@code PERMISSION_DENIED} (or {@code UNAUTHENTICATED}) is thrown. This
+   * closes the transaction-hijack where a caller guessing another user's transaction id could drive it on a
+   * database it cannot otherwise access.
+   */
+  private TransactionContext resolveAuthorizedTransaction(final String txId, final DatabaseCredentials credentials) {
+    final TransactionContext txCtx = lookupActiveTransaction(txId);
+    if (txCtx == null)
+      return null;
+    authorizeTransactionAccess(txCtx, credentials);
+    return txCtx;
+  }
+
+  /**
+   * Authenticates the caller and authorizes them for the transaction's REAL database (never a
+   * request-supplied database name), mirroring {@link #getDatabase}'s gate, then enforces transaction
+   * ownership: only the principal that opened the transaction may drive it. Throws a gRPC status exception
+   * (fail-closed) on any mismatch.
+   */
+  private void authorizeTransactionAccess(final TransactionContext txCtx, final DatabaseCredentials credentials) {
+    // Authorize against the transaction's actual database so a caller cannot lie about the database name.
+    validateCredentials(credentials, txCtx.db.getName());
+
+    final String caller = resolvedUsername(credentials);
+    if (txCtx.owner != null && !txCtx.owner.equals(caller))
+      throw Status.PERMISSION_DENIED.withDescription("Transaction is owned by another user").asRuntimeException();
+  }
+
+  /**
+   * True when the caller explicitly supplied a non-blank transaction id that resolves to no active
+   * transaction - typically because the idle reaper already rolled it back. This is distinct from a
+   * genuinely absent/blank id, which legitimately means "no external transaction, use the auto-transaction
+   * path". A transaction-scoped write RPC must fail loudly in this case instead of silently auto-committing.
+   */
+  private static boolean isUnknownSuppliedTransaction(final String txId, final TransactionContext txCtx) {
+    return txCtx == null && txId != null && !txId.isBlank();
+  }
+
+  /**
+   * gRPC status for a write/stream RPC that carried a non-blank transaction id no longer registered on the
+   * server. FAILED_PRECONDITION signals the client that the transaction it believed it was inside is gone,
+   * so the call must not silently fall through to a per-call auto-commit and lose the atomicity the client
+   * expected.
+   */
+  private static Status unknownTransactionStatus(final String txId) {
+    return Status.FAILED_PRECONDITION.withDescription(
+        "Unknown or expired transaction id: " + txId + " (it may have been rolled back by the idle reaper)");
+  }
+
+  /**
+   * Re-checks, from inside a transaction's dedicated executor task, that {@code txCtx} is still the
+   * transaction registered under its id. A concurrent commitTransaction/rollbackTransaction/idle-reap can
+   * finalize the transaction and shut down its executor between a transaction-scoped RPC's initial resolve
+   * (via {@link #resolveAuthorizedTransaction}) and the dispatched task actually running on it. Without this
+   * check that race surfaces as an opaque {@code RejectedExecutionException} -> {@code Status.INTERNAL}
+   * instead of the same friendly unknown-transaction status callers already get when the id is gone at
+   * resolve time (issue #6709). Package-private so it can be exercised directly in tests without needing a
+   * real timing race.
+   * <p>
+   * This checks map membership, not queue position, so it is intentionally stricter than the old "no
+   * in-flight work is lost" FIFO guarantee documented on {@link #reapIdleTransactions}: a task that is
+   * genuinely queued ahead of a concurrent finalizer's own task (and would have completed correctly under
+   * that guarantee) can still observe the finalizer's {@code activeTransactions} removal - which is a cheap,
+   * synchronous map operation unrelated to the executor's queue - and reject here instead of running to
+   * completion. This trades a rare, previously-undefined outcome (a client-side race between an in-flight
+   * write and its own commit/rollback, or a write landing in the idle-reaper's narrow re-check window) for a
+   * loud, well-defined {@code FAILED_PRECONDITION} instead of silent inclusion in - or corruption by - a
+   * transaction the caller no longer holds a live handle to. See {@link #submitToActiveTransaction} for the
+   * companion case where the executor is already shut down before the task can even be submitted.
+   */
+  void requireTransactionStillActive(final TransactionContext txCtx) {
+    if (activeTransactions.get(txCtx.txId) != txCtx)
+      throw unknownTransactionStatus(txCtx.txId).asRuntimeException();
+  }
+
+  /**
+   * Submits {@code task} onto {@code txCtx}'s dedicated executor, first re-validating (inside the submitted
+   * task, via {@link #requireTransactionStillActive}) that the transaction is still the one registered under
+   * its id. Also covers the narrower window where a concurrent commitTransaction/rollbackTransaction/idle-reap
+   * has already finished and shut the executor down by the time this call happens: {@code submit()} itself
+   * then throws {@link RejectedExecutionException} synchronously, before the task (and its liveness check)
+   * ever runs. That is converted here to the same unknown-transaction status instead of leaking a raw
+   * executor-internals exception up through the RPC's catch block (issue #6709 cycle-2 review).
+   */
+  <T> Future<T> submitToActiveTransaction(final TransactionContext txCtx, final Callable<T> task) {
+    // #8134: read HERE, on the thread the RPC was dispatched on, because that is where the gRPC Context is
+    // attached - the transaction's dedicated executor thread has none. Every RPC that runs work inside a
+    // CLIENT-MANAGED transaction comes through this method, which is why the sampling lives here rather than
+    // in each of the dozen RPCs: commitTransaction and rollbackTransaction submit to the executor directly and
+    // are therefore exempt, exactly as /commit is exempt from the HTTP header
+    // (DatabaseAbstractHandler.reportsSessionPartialCommit()) - a transaction that committed in full has
+    // nothing left to replay and must not be described as half-published.
+    final GrpcSessionPartialCommitInterceptor.Verdict partialCommit =
+        GrpcSessionPartialCommitInterceptor.currentVerdict();
+    // The RPC's registry entry, published on the gRPC thread by GrpcAdmissionInterceptor: the statement runs on the
+    // transaction's thread, so the entry goes with it there, where its checks and its commits read it (issue #9689)
+    final RunningQuery runningQuery = RunningQuery.current();
+    // The RPC's admission slot, taken on the gRPC thread by GrpcAdmissionInterceptor: the statement runs on the
+    // transaction's thread, so the slot goes with it there, where a forward to the leader or a wait on an explicit lock
+    // gives it back (issue #10140). Left behind, those releases read an empty thread and hold the slot for the whole wait
+    final QueryAdmissionGate.Handoff admission = QueryAdmissionGate.getInstance().handOff();
+    try {
+      return txCtx.executor.submit(() -> {
+        requireTransactionStillActive(txCtx);
+        final com.arcadedb.database.TransactionContext engineTx = txCtx.engineTransaction;
+        final long commitCountAtStart = engineTx != null ? engineTx.getCommitCount() : 0;
+        // Tagged as the client request it is (issue #8363): this thread runs outside the call's listener callbacks,
+        // where GrpcProtocolContextInterceptor tags the work, and RaftReplicatedDatabase tells a client from the
+        // engine by the tag when it refuses requests on a database being replaced from the leader's snapshot.
+        ProtocolContext.set(GRPC_PROTOCOL);
+        final RunningQuery.Binding binding = runningQuery != null ? runningQuery.bind() : null;
+        final QueryAdmissionGate.Adoption adoption = admission.adopt();
+        try {
+          return task.call();
+        } finally {
+          adoption.close();
+          if (binding != null)
+            binding.close();
+          if (runningQuery != null && runningQuery.isTerminated())
+            endTerminatedTransaction(txCtx, runningQuery);
+          ProtocolContext.clear();
+          // In a finally, because the statement that publishes half the block is often the same one that then
+          // fails: a verdict only reported on the success path would miss the case the guard exists for.
+          //
+          // Raised on the executor thread and read on the gRPC thread when the call closes. Every one of this
+          // method's callers joins the Future it returns before that close - the unary RPCs on the response
+          // they send, streamQuery and the chunked inserts on each unit of work - so the verdict is always
+          // established before it is read, whatever kind of RPC asked for it.
+          if (com.arcadedb.database.TransactionContext.isPartiallyCommitted(engineTx, commitCountAtStart))
+            GrpcSessionPartialCommitInterceptor.raise(partialCommit);
+        }
+      });
+    } catch (final RejectedExecutionException ree) {
+      throw unknownTransactionStatus(txCtx.txId).asRuntimeException();
+    }
+  }
+
+  /**
+   * Scans the registered transactions and reclaims any that have been idle past {@code txMaxIdleMs}, or (when
+   * configured) older than {@code txMaxAgeMs}. Each reaped transaction is removed atomically so the sweep never
+   * races a concurrent commit/rollback, then rolled back on its own dedicated thread and its executor shut down.
+   */
+  private void reapIdleTransactions() {
+    try {
+      final long now = System.currentTimeMillis();
+      int reaped = 0;
+      for (final Map.Entry<String, TransactionContext> entry : activeTransactions.entrySet()) {
+        final TransactionContext ctx = entry.getValue();
+        final long idleMs = now - ctx.lastAccessMs;
+        final long ageMs = now - ctx.createdAtMs;
+        final boolean idleExpired = txMaxIdleMs > 0 && idleMs >= txMaxIdleMs;
+        final boolean ageExpired = txMaxAgeMs > 0 && ageMs >= txMaxAgeMs;
+        if (!idleExpired && !ageExpired)
+          continue;
+
+        // CON-5: for an idle-only reap, re-read lastAccessMs immediately before claiming the transaction so a
+        // request that touched it (via lookupActiveTransaction()) between the staleness read above and the
+        // remove below is not reaped out from under an active caller. An age-expired transaction is reaped
+        // regardless, since createdAtMs never advances on touch().
+        if (!ageExpired) {
+          final long freshIdleMs = System.currentTimeMillis() - ctx.lastAccessMs;
+          if (txMaxIdleMs <= 0 || freshIdleMs < txMaxIdleMs)
+            continue;
+        }
+
+        // remove(key, value) ensures only one of the reaper / commit / rollback wins the cleanup.
+        // Residual TOCTOU note: a request could lookupActiveTransaction() (touch + submit work) in the instant
+        // between the re-read above and this remove. That window only opens for an already-idle transaction;
+        // the executor still lets that already-submitted command run to completion before the asynchronous
+        // shutdown() in reapTransaction() lets the thread terminate, so it is never silently discarded or
+        // interrupted - but as of issue #6709, requireTransactionStillActive() means the command itself now
+        // observes this remove() and rejects with FAILED_PRECONDITION rather than completing normally. Trading
+        // "always completes" for "completes or fails loudly, never silently corrupted" was judged the better
+        // default for a window this narrow (a caller racing its own request against the idle reaper).
+        if (activeTransactions.remove(entry.getKey(), ctx)) {
+          LogManager.instance().log(this, Level.FINE,
+              "Reaping abandoned gRPC transaction txId=%s (idleMs=%s ageMs=%s)", entry.getKey(), idleMs, ageMs);
+          releaseTransactionSlot(ctx.owner);
+          reapTransaction(ctx);
+          reaped++;
+        }
+      }
+      // A single summary line per sweep instead of one WARNING per transaction avoids flooding the log when a
+      // burst of abandoned transactions is reclaimed at once.
+      if (reaped > 0)
+        LogManager.instance().log(this, Level.WARNING,
+            "Reaped %s abandoned gRPC transaction(s): rolled back and released their executor/database resources",
+            reaped);
+    } catch (final Exception e) {
+      LogManager.instance().log(this, Level.WARNING, "Error while reaping idle gRPC transactions", e);
+    }
+  }
+
+  /**
+   * Ends the client transaction a terminated statement ran in, on the transaction's own thread (issue #9689): its
+   * transaction is rolled back and the transaction removed, so a later commit is told it does not exist instead of
+   * publishing what the stopped statement left in it. The client that stops a statement wants none of it to stand,
+   * whether or not the statement reached a check before it ended - the same rule as for an HTTP transaction session.
+   */
+  private void endTerminatedTransaction(final TransactionContext txCtx, final RunningQuery runningQuery) {
+    // First, whoever owns the transaction now: a commit or rollback that claimed it while this statement ran has its
+    // task queued behind this one on the same thread, and reads the flag before it touches anything
+    txCtx.terminated = true;
+    try {
+      if (txCtx.db != null && txCtx.db.isTransactionActive())
+        txCtx.db.rollback();
+      runningQuery.setRolledBack();
+    } catch (final Exception e) {
+      LogManager.instance().log(this, Level.WARNING, "Error rolling back the transaction of a terminated statement txId=%s", e,
+          txCtx.txId);
+    } finally {
+      // Released here only if nobody claimed it meanwhile: a commit or rollback that did releases it itself
+      if (activeTransactions.remove(txCtx.txId, txCtx)) {
+        releaseTransactionSlot(txCtx.owner);
+        txCtx.shutdown();
+      }
+    }
+  }
+
+  /**
+   * Rolls back the abandoned transaction on its dedicated thread (where its DatabaseContext lives) and shuts the
+   * executor down. The rollback is submitted without blocking the single reaper thread: {@code shutdown()} (not
+   * {@code shutdownNow()}) lets the just-submitted rollback run to completion before the executor terminates, so a
+   * slow rollback never stalls reclamation of the remaining transactions in the same sweep.
+   */
+  private void reapTransaction(final TransactionContext txCtx) {
+    try {
+      if (txCtx.db != null && txCtx.db.isOpen()) {
+        txCtx.executor.submit(() -> {
+          try {
+            txCtx.db.rollback();
+          } catch (final Exception e) {
+            LogManager.instance().log(this, Level.WARNING, "Failed to rollback abandoned transaction %s during reaping",
+                e, txCtx.txId);
+          }
+        });
+      }
+    } catch (final RejectedExecutionException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Could not submit rollback for abandoned transaction %s; executor already shutting down", e, txCtx.txId);
+    } finally {
+      txCtx.shutdown();
+    }
+  }
+
+  public void close() {
+    // Stop the idle reaper first so it does not race the shutdown drain below.
+    if (txReaper != null)
+      txReaper.shutdownNow();
+
+    // Close all open databases
+    for (Database db : databasePool.values()) {
+      try {
+        if (db != null && db.isOpen()) {
+          db.close();
+        }
+      } catch (Exception e) {
+        LogManager.instance().log(this, Level.SEVERE, "Error closing database", e);
+      }
+    }
+    databasePool.clear();
+
+    // Clean up transactions - shutdown executors and rollback
+    for (TransactionContext txCtx : activeTransactions.values()) {
+      try {
+        if (txCtx.db != null && txCtx.db.isOpen()) {
+          // Execute rollback on the transaction's thread
+          txCtx.executor.submit(() -> {
+            try {
+              txCtx.db.rollback();
+            } catch (Exception e) {
+              LogManager.instance().log(this, Level.WARNING, "Failed to rollback transaction %s during shutdown", e,
+                  txCtx.txId);
+            }
+          }).get();
+        }
+      } catch (Exception e) {
+        LogManager.instance().log(this, Level.SEVERE, "Error closing transaction", e);
+      } finally {
+        txCtx.shutdown();
+      }
+    }
+    activeTransactions.clear();
+  }
+
+  @Override
+  public void executeCommand(ExecuteCommandRequest req, StreamObserver<ExecuteCommandResponse> resp) {
+
+    final long t0 = System.nanoTime();
+    // Guards the catch block against calling onError once the success path has already fully delivered a
+    // terminal onNext/onCompleted pair - the same double-close exposure noted for the in-band error response
+    // this replaces (issue #6192).
+    boolean responded = false;
+
+    try {
+      // Check if this is an externally-managed transaction (started via beginTransaction RPC)
+      final boolean hasTx = req.hasTransaction();
+      final var tx = hasTx ? req.getTransaction() : null;
+      final String incomingTxId = hasTx && tx != null ? tx.getTransactionId() : null;
+      final TransactionContext txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials());
+
+      if (isUnknownSuppliedTransaction(incomingTxId, txCtx)) {
+        // The client supplied a transaction id that is no longer active (e.g. reaped). Reject instead of
+        // silently auto-committing this write outside the transaction the client believes it is in.
+        resp.onError(unknownTransactionStatus(incomingTxId).asException());
+        return;
+      }
+
+      final ExecuteCommandResponse response;
+      if (txCtx != null) {
+        // External transaction - execute command on the transaction's dedicated thread
+        LogManager.instance().log(this, Level.FINE,
+            "executeCommand(): using external transaction %s, executing on dedicated thread", incomingTxId);
+
+        final Future<ExecuteCommandResponse> future =
+            submitToActiveTransaction(txCtx, () -> executeCommandInternal(req, t0, txCtx.db, true));
+
+        response = future.get();
+      } else {
+        // No external transaction - execute on current thread
+        Database db = getDatabase(req.getDatabase(), req.getCredentials());
+        response = executeCommandWithRetries(req, t0, db);
+      }
+      resp.onNext(response);
+      // Set before onCompleted(), not after: once onNext has handed a response to the observer, the RPC must
+      // never fall through to onError, regardless of what onCompleted() itself does. A concurrent client-side
+      // cancel landing between the two calls can make onCompleted() throw; setting the flag only after it
+      // returns would leave that narrow window where the catch below still calls onError on an already-
+      // -delivered call, hitting the exact double-close IllegalStateException the guard exists to prevent.
+      responded = true;
+      resp.onCompleted();
+
+    } catch (Exception e) {
+      // Unwrap ExecutionException to get the root cause
+      Throwable cause = e;
+      if (e instanceof ExecutionException && e.getCause() != null) {
+        cause = e.getCause();
+      }
+      GrpcErrorMapper.logFailure(this, "ERROR in executeCommand", cause);
+
+      // Every failure now goes through GrpcErrorMapper and a gRPC error status, the same as createRecord,
+      // beginTransaction, commitTransaction and graphBatchLoad - not just the leader refusal that needed the
+      // redirect trailers (issue #6183). The in-band success=false envelope this RPC used to fall back to for
+      // everything else erased the exception type on the wire; the client's handleGrpcException/
+      // GrpcClientErrorMapper already rebuilds the exact type from the status + trailers (issue #6192).
+      if (!responded)
+        resp.onError(mapError(cause, "ExecuteCommand"));
+    }
+  }
+
+  /**
+   * Runs an executeCommand that is not part of a client-managed transaction. An auto-commit command (no transaction in the
+   * request and none active on the thread) is retried on a transient write conflict up to {@link GlobalConfiguration#TX_RETRIES}
+   * attempts, exactly as the HTTP handler does (issue #10942); {@code ABORTED} reaches the client only once they are used up.
+   * <p>
+   * Re-running is safe for the reason it is safe over HTTP: each failed attempt has rolled its own transaction back before the
+   * exception leaves {@code LocalDatabase.transaction}, so the next one starts from committed state. A command that carries a
+   * transaction in the request, or runs inside one already active, is never retried: the retry would discard work the
+   * client owns.
+   */
+  private ExecuteCommandResponse executeCommandWithRetries(final ExecuteCommandRequest req, final long t0, final Database db) {
+    if (req.hasTransaction() || db.isTransactionActive())
+      return executeCommandInternal(req, t0, db, false);
+
+    // LocalDatabase.transaction() owns the retry loop: the rollback between attempts and the jittered back-off that keeps
+    // contending writers from colliding again in lock step, the same call the HTTP handler makes
+    final int retries = Math.max(1, serverConfiguration().getValueAsInteger(GlobalConfiguration.TX_RETRIES));
+    final AtomicReference<ExecuteCommandResponse> response = new AtomicReference<>();
+    ((DatabaseInternal) db).transaction(() -> response.set(executeCommandInternal(req, t0, db, false)), false, retries);
+    return response.get();
+  }
+
+  /**
+   * Internal implementation of executeCommand that runs on the appropriate thread.
+   *
+   * @param req                   the command request
+   * @param t0                    start time in nanos
+   * @param db                    the database to use
+   * @param isExternalTransaction true if this is part of an externally-managed transaction
+   * @return the response
+   */
+  private ExecuteCommandResponse executeCommandInternal(ExecuteCommandRequest req, long t0,
+                                                        Database db, boolean isExternalTransaction) {
+
+    boolean beganHere = false;
+    final QueryProfile profile = new QueryProfile();
+    QueryProfile.pushCurrent(profile);
+    ProtocolContext.set("grpc");
+    String profileLanguage = null;
+
+    try {
+      final long deserStart = System.nanoTime();
+      final Map<String, Object> params = GrpcTypeConverter.convertParameters(req.getParametersMap());
+
+      final String language = langOrDefault(req.getLanguage());
+      profileLanguage = language;
+      profile.addDeserializationNanos(System.nanoTime() - deserStart);
+
+      // Transaction: begin if requested
+      final boolean hasTx = req.hasTransaction();
+      final var tx = hasTx ? req.getTransaction() : null;
+
+      LogManager.instance().log(this, Level.FINE, "executeCommandInternal(): hasTx = %s tx = %s isExternal = %s",
+          hasTx, tx, isExternalTransaction);
+
+      // Auto-wrap in a tx if the client didn't send a tx and none is active (only for non-external)
+      final boolean activeAtEntry = db.isTransactionActive();
+      final boolean autoWrap = !isExternalTransaction && !hasTx && !activeAtEntry;
+
+      if (isExternalTransaction) {
+        // Transaction already started via beginTransaction() - don't begin again
+        LogManager.instance().log(this, Level.FINE,
+            "executeCommandInternal(): external transaction - tx already active, not beginning");
+      } else if (hasTx && tx.getBegin()) {
+        db.begin();
+        // The client asked for this transaction and ends it with its own commit/rollback flag: an HA replica runs the
+        // statement in it rather than forwarding it, which would commit it on the leader whatever the flag says (#10040)
+        ((DatabaseInternal) db).getTransaction().setClientManaged(true);
+        beganHere = true;
+      } else if (autoWrap) {
+        // Server-side safety: keep UPDATE/UPSERT/MERGE pipelines atomic
+        LogManager.instance().log(this, Level.FINE,
+            "executeCommandInternal(): auto-wrapping in tx because no client tx and none active");
+        db.begin();
+        beganHere = true;
+      }
+
+      long affected = 0L;
+
+      final boolean returnRows = req.getReturnRows();
+      // The configured ceiling that bounds ExecuteQuery (0 or -1 = unlimited) also bounds ExecuteCommand: a request
+      // without max_rows gets it as its default, and a larger max_rows cannot bypass it, exactly as for ExecuteQuery.
+      // It replaces a private hard-coded 1000 that made the client's schema and metadata commands, which send no
+      // max_rows, fail on any database with more than 1000 types (issue #9861).
+      final int configuredMaxRows = serverConfiguration().getValueAsInteger(GlobalConfiguration.SERVER_GRPC_QUERY_MAX_RESULT_ROWS);
+      final int ceilingRows = configuredMaxRows > 0 ? configuredMaxRows : Integer.MAX_VALUE;
+      final int maxRows = req.getMaxRows() > 0 ? Math.min(req.getMaxRows(), ceilingRows) : ceilingRows;
+
+      ExecuteCommandResponse.Builder out = ExecuteCommandResponse.newBuilder()
+          .setSuccess(true)
+          .setMessage("OK");
+
+      // Execute the command
+
+      LogManager.instance().log(this, Level.FINE, "executeCommandInternal(): command = %s", req.getCommand());
+
+      long serializationAccum = 0L;
+      final long engineStart = System.nanoTime();
+      QueryStatistics writeStats = null;
+
+      try (ResultSet rs = db.command(language, req.getCommand(), params)) {
+
+        if (rs != null) {
+
+          LogManager.instance().log(this, Level.FINE, "executeCommandInternal(): rs = %s", rs);
+
+          if (returnRows) {
+
+            LogManager.instance().log(this, Level.FINE, "executeCommandInternal(): returning rows ...");
+
+            int emitted = 0;
+
+            while (rs.hasNext()) {
+
+              Result result = rs.next();
+
+              if (result.isElement()) {
+                affected++;
+              } else {
+
+                for (String p : result.getPropertyNames()) {
+                  Object v = result.getProperty(p);
+                  if (v instanceof Number n) {
+                    affected += n.longValue();
+                  }
+                }
+              }
+
+              final long serRowStart = System.nanoTime();
+              // Convert Result to GrpcRecord, preserving aliases and all properties
+              GrpcRecord grpcRecord = convertResultToGrpcRecord(result, db,
+                  new ProjectionConfig(true, ProjectionEncoding.PROJECTION_AS_JSON, 0));
+              out.addRecords(grpcRecord);
+              serializationAccum += System.nanoTime() - serRowStart;
+
+              emitted++;
+
+              // Issue #6756 (3): mirror executeQuery's hard ceiling (RESOURCE_EXHAUSTED) instead of
+              // silently dropping rows past maxRows with no indication to the caller that the result was
+              // incomplete.
+              if (emitted >= maxRows && rs.hasNext())
+                throw Status.RESOURCE_EXHAUSTED
+                    .withDescription("ExecuteCommand result exceeds the maximum of " + maxRows
+                        + " rows; set a larger max_rows, add a LIMIT, or use return_rows=false")
+                    .asRuntimeException();
+            }
+          } else {
+
+            LogManager.instance().log(this, Level.FINE, "executeCommandInternal(): not returning rows ... rs = %s", rs);
+
+            // Not returning rows: still consume to compute 'affected'
+            while (rs.hasNext()) {
+              Result r = rs.next();
+              if (r.isElement()) {
+                affected++;
+              } else {
+                for (String p : r.getPropertyNames()) {
+                  Object v = r.getProperty(p);
+                  if (v instanceof Number n)
+                    affected += n.longValue();
+                }
+              }
+            }
+          }
+
+          writeStats = rs.getStatistics().orElse(null);
+        }
+      }
+
+      final long engineEnd = System.nanoTime();
+      profile.addEngineNanos(engineEnd - engineStart - serializationAccum);
+      profile.addSerializationNanos(serializationAccum);
+
+      LogManager.instance().log(this, Level.FINE, "executeCommandInternal(): after - hasTx = %s tx = %s", hasTx, tx);
+
+      // Handle transaction commit/rollback
+      if (isExternalTransaction) {
+        // Transaction was started via beginTransaction() RPC - don't touch its lifecycle
+        LogManager.instance().log(this, Level.FINE,
+            "executeCommandInternal(): external transaction - skipping auto-commit/rollback");
+      } else if (hasTx) {
+        // Transaction end — precedence: rollback > commit > begin-only⇒commit
+        if (tx.getRollback()) {
+          LogManager.instance()
+              .log(this, Level.FINE, "executeCommandInternal(): rolling back db=%s tid=%s", db.getName(),
+                  tx.getTransactionId());
+          db.rollback();
+        } else if (tx.getCommit()) {
+          LogManager.instance()
+              .log(this, Level.FINE, "executeCommandInternal(): committing [tx.getCommit() == true] db=%s tid=%s",
+                  db.getName(),
+                  tx.getTransactionId());
+          db.commit();
+        } else if (beganHere && db.isTransactionActive()) {
+          // Began but no explicit commit/rollback flag — default to commit (HTTP parity)
+          LogManager.instance()
+              .log(this, Level.FINE, "executeCommandInternal(): committing [beganHere == true] db=%s tid=%s",
+                  db.getName(),
+                  tx.getTransactionId());
+          db.commit();
+        }
+      } else if (beganHere && db.isTransactionActive()) {
+        // Auto-wrapped tx: ensure we commit after fully draining ResultSet
+        LogManager.instance().log(this, Level.FINE, "executeCommandInternal(): committing [autoWrap] db=%s",
+            db.getName());
+        db.commit();
+      }
+
+      final long ms = (System.nanoTime() - t0) / 1_000_000L;
+      final long serFinalStart = System.nanoTime();
+      out.setAffectedRecords(affected).setExecutionTimeMs(ms);
+      if (writeStats != null && writeStats.containsUpdates())
+        out.setStats(QueryUpdateStats.newBuilder()
+            .setNodesCreated(writeStats.getNodesCreated())
+            .setNodesDeleted(writeStats.getNodesDeleted())
+            .setRelationshipsCreated(writeStats.getRelationshipsCreated())
+            .setRelationshipsDeleted(writeStats.getRelationshipsDeleted())
+            .setPropertiesSet(writeStats.getPropertiesSet())
+            .setLabelsAdded(writeStats.getLabelsAdded())
+            .setLabelsRemoved(writeStats.getLabelsRemoved())
+            .setIndexesAdded(writeStats.getIndexesAdded())
+            .setIndexesRemoved(writeStats.getIndexesRemoved())
+            .setConstraintsAdded(writeStats.getConstraintsAdded())
+            .setConstraintsRemoved(writeStats.getConstraintsRemoved())
+            .setContainsUpdates(true)
+            .build());
+      final ExecuteCommandResponse response = out.build();
+      profile.addSerializationNanos(System.nanoTime() - serFinalStart);
+      return response;
+
+    } catch (Exception e) {
+
+      // Not logged here: the exception is rethrown below and executeCommand logs it once, at the level its category earns (issue #10943)
+
+      // Best-effort rollback if we began here and failed (only for non-external transactions)
+      try {
+        if (beganHere && db != null && !isExternalTransaction) {
+          db.rollback();
+        } else if (isExternalTransaction) {
+          LogManager.instance().log(this, Level.FINE,
+              "executeCommandInternal(): error occurred but external transaction - skipping auto-rollback");
+        }
+      } catch (Exception ignore) {
+        /* no-op */
+      }
+
+      // Every failure is rethrown, once the rollback above has run, for executeCommand to map through
+      // GrpcErrorMapper into a gRPC error status (issue #6192) - this response envelope has nowhere to carry
+      // the exception type, and for a leader refusal nowhere to carry the redirect trailers either
+      // (issue #6183). A statement sent to a follower does not normally raise that one at all:
+      // RaftReplicatedDatabase.command forwards a DDL or non-idempotent statement to the leader rather than
+      // refusing it. What reaches this branch is the leadership change that lands between that decision and
+      // the schema write - the second isLeader() check inside recordFileChanges - where the caller is holding
+      // a failure it can only act on if it is told which node to repeat it against.
+      // Every engine exception (ArcadeDBException and its subtypes, including ServerIsNotTheLeaderException)
+      // is unchecked, so this branch is not expected to trigger in practice. It stays only because the method
+      // has no throws clause; if it ever did fire, the synthetic RuntimeException it wraps with would itself
+      // become the reported class name on the trailer instead of the real cause - the same class of type
+      // erasure this fix eliminates for everything else - since GrpcErrorMapper.unwrap only peels one level of
+      // ExecutionException, not an arbitrary wrapper.
+      if (e instanceof RuntimeException re)
+        throw re;
+      throw new RuntimeException(e);
+    } finally {
+      ProtocolContext.clear();
+      recordGrpcProfile("grpc.command", profile, db != null ? db.getName() : req.getDatabase(),
+          profileLanguage != null ? profileLanguage : req.getLanguage(), req.getCommand());
+      QueryProfile.popCurrent();
+    }
+  }
+
+  private void recordGrpcProfile(final String metricPrefix, final QueryProfile profile, final String databaseName,
+                                 final String language, final String queryText) {
+    Metrics.counter(metricPrefix).increment();
+    Metrics.timer(metricPrefix + ".deserialization").record(profile.getDeserializationNanos(), TimeUnit.NANOSECONDS);
+    Metrics.timer(metricPrefix + ".engine").record(profile.getEngineNanos(), TimeUnit.NANOSECONDS);
+    Metrics.timer(metricPrefix + ".serialization").record(profile.getSerializationNanos(), TimeUnit.NANOSECONDS);
+
+    if (arcadeServer == null)
+      return;
+    final ServerQueryProfiler serverProfiler = arcadeServer.getQueryProfiler();
+    if (serverProfiler == null || !serverProfiler.isRecording())
+      return;
+    serverProfiler.recordQuery(databaseName, language, queryText, profile, null);
+  }
+
+  @Override
+  public void createRecord(CreateRecordRequest req, StreamObserver<CreateRecordResponse> resp) {
+    // Check for external transaction
+    final String incomingTxId = req.hasTransaction() ? req.getTransaction().getTransactionId() : null;
+    final TransactionContext txCtx;
+    try {
+      txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials());
+    } catch (final StatusRuntimeException e) {
+      resp.onError(e);
+      return;
+    }
+
+    if (isUnknownSuppliedTransaction(incomingTxId, txCtx)) {
+      // Non-blank transaction id the server no longer knows about (e.g. reaped): fail loudly instead of
+      // silently auto-committing this write outside the transaction the client believes it is in.
+      resp.onError(unknownTransactionStatus(incomingTxId).asException());
+      return;
+    }
+
+    // Issue #6756 (2): guards each catch below against calling onError once onNext has already handed a
+    // response to the observer - a concurrent client-side cancel landing between onNext and onCompleted can
+    // make onCompleted() throw, and without this guard the catch would call onError on an already-closed
+    // call (the same double-terminate exposure fixed for executeCommand in #6192).
+    boolean responded = false;
+
+    if (txCtx != null) {
+      // External transaction — execute on its dedicated thread to maintain thread-local state
+      try {
+        final Future<CreateRecordResponse> future =
+            submitToActiveTransaction(txCtx, () -> createRecordInternal(req, txCtx.db));
+        resp.onNext(future.get());
+        responded = true;
+        resp.onCompleted();
+      } catch (Exception e) {
+        final Throwable cause = e instanceof ExecutionException && e.getCause() != null ? e.getCause() : e;
+        GrpcErrorMapper.logFailure(this, "ERROR in createRecord (external tx)", cause);
+        // Preserve the engine exception type (e.g. DuplicatedKeyException -> ALREADY_EXISTS with index/keys)
+        // so the client can reconstruct it instead of receiving an opaque INTERNAL.
+        if (!responded)
+          resp.onError(mapError(cause, "CreateRecord"));
+      }
+      return;
+    }
+
+    // No external transaction — inline per-call handling
+    try {
+      final Database db = getDatabase(req.getDatabase(), req.getCredentials());
+      resp.onNext(createRecordInternal(req, db));
+      responded = true;
+      resp.onCompleted();
+    } catch (Exception e) {
+      GrpcErrorMapper.logFailure(this, "ERROR in createRecord", e);
+      if (!responded)
+        resp.onError(mapError(e, "CreateRecord"));
+    }
+  }
+
+  private CreateRecordResponse createRecordInternal(final CreateRecordRequest req, final Database db) {
+    final String cls = req.getType();
+    if (cls == null || cls.isEmpty())
+      throw new IllegalArgumentException("targetClass is required");
+
+    final Schema schema = db.getSchema();
+    final DocumentType dt = schema.getType(cls);
+    if (dt == null)
+      throw new IllegalArgumentException("Class not found: " + cls);
+
+    // All properties from the request (proto map) — nested under "record"
+    final Map<String, GrpcValue> props = req.getRecord().getPropertiesMap();
+
+    final boolean beganHere = !db.isTransactionActive();
+    if (beganHere)
+      db.begin();
+
+    try {
+      // --- Vertex ---
+      if (dt instanceof VertexType) {
+        final MutableVertex v = db.newVertex(cls);
+        props.forEach((k, val) -> v.set(k, toJavaForProperty(db, v, dt, k, val)));
+        // The reply names the record, so a create a listener vetoed is a refusal and not a RID that was never assigned (issue #10085)
+        if (!v.saveReportingVeto())
+          throw vetoed(cls);
+
+        if (beganHere)
+          db.commit();
+
+        return CreateRecordResponse.newBuilder().setRid(v.getIdentity().toString()).build();
+      }
+
+      // --- Edge ---
+      if (dt instanceof EdgeType) {
+        String outStr = null, inStr = null;
+
+        if (props.containsKey("out")) {
+          GrpcValue pv = props.get("out");
+          outStr = pv.getKindCase() == GrpcValue.KindCase.STRING_VALUE ? pv.getStringValue() :
+              String.valueOf(fromGrpcValue(pv));
+        }
+
+        if (props.containsKey("in")) {
+          GrpcValue pv = props.get("in");
+          inStr = pv.getKindCase() == GrpcValue.KindCase.STRING_VALUE ? pv.getStringValue() :
+              String.valueOf(fromGrpcValue(pv));
+        }
+
+        if (outStr == null || inStr == null)
+          throw new IllegalArgumentException("Edge requires 'out' and 'in' RIDs");
+
+        final var outEl = db.lookupByRID(new RID(outStr), false);
+        final var inEl = db.lookupByRID(new RID(inStr), false);
+        final Vertex outV = outEl.asVertex(false);
+
+        // The properties are set on the edge BEFORE it is saved, so they are part of the create: a listener's veto and a unique index
+        // that refuses one of them refuse the whole edge, and nothing is left wired in an externally managed transaction (issue #10085)
+        // (an embedded property is created on its owner, which is why the values cannot be converted before the edge exists)
+        final Consumer<MutableEdge> setProperties = edge -> props.forEach((k, val) -> {
+          if (!"out".equals(k) && !"in".equals(k))
+            edge.set(k, toJavaForProperty(db, edge, dt, k, val));
+        });
+        final MutableEdge e = ((DatabaseInternal) db).getGraphEngine().newEdgeInitializedReportingVeto(outV, cls, inEl, setProperties);
+        if (e == null)
+          throw vetoed(cls, outStr, inStr);
+
+        if (beganHere)
+          db.commit();
+
+        return CreateRecordResponse.newBuilder().setRid(e.getIdentity().toString()).build();
+      }
+
+      // --- Document ---
+      final MutableDocument d = db.newDocument(cls);
+      props.forEach((k, val) -> d.set(k, toJavaForProperty(db, d, dt, k, val)));
+      if (!d.saveReportingVeto())
+        throw vetoed(cls);
+
+      if (beganHere)
+        db.commit();
+
+      return CreateRecordResponse.newBuilder().setRid(d.getIdentity().toString()).build();
+    } catch (Exception e) {
+      if (beganHere) {
+        try { db.rollback(); } catch (Exception ignore) { }
+      }
+      throw e;
+    }
+  }
+
+  /** The refusal of a write that has to answer a record, which a listener's veto leaves without one (issue #10085). */
+  private static RecordVetoedException vetoed(final String typeName) {
+    return RecordVetoedException.ofCreate(typeName);
+  }
+
+  /** The same for an edge, which names the vertices it would have connected. */
+  private static RecordVetoedException vetoed(final String typeName, final String from, final String to) {
+    return new RecordVetoedException("Cannot create edge of type '" + typeName + "' from " + from + " to " + to + ": a listener vetoed it");
+  }
+
+  @Override
+  public void lookupByRid(LookupByRidRequest req, StreamObserver<LookupByRidResponse> resp) {
+    // When the read is part of an externally-managed transaction, execute it on the transaction's dedicated thread so the
+    // record version is tracked in that transaction. Under REPEATABLE_READ this is what lets a later write detect a
+    // concurrent modification on commit, mirroring the HTTP behavior (issue #4533).
+    final String incomingTxId = req.hasTransaction() ? req.getTransaction().getTransactionId() : null;
+    final TransactionContext txCtx;
+    try {
+      txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials());
+    } catch (final StatusRuntimeException e) {
+      resp.onError(e);
+      return;
+    }
+
+    if (isUnknownSuppliedTransaction(incomingTxId, txCtx)) {
+      // Non-blank transaction id the server no longer knows about (e.g. reaped): fail loudly instead of
+      // silently auto-committing this write outside the transaction the client believes it is in.
+      resp.onError(unknownTransactionStatus(incomingTxId).asException());
+      return;
+    }
+
+    // Issue #6756 (2): guards each catch below against calling onError once onNext has already handed a
+    // response to the observer - see the identical guard on executeCommand (#6192) / createRecord.
+    boolean responded = false;
+
+    if (txCtx != null) {
+      try {
+        final Future<LookupByRidResponse> future =
+            submitToActiveTransaction(txCtx, () -> lookupByRidInternal(req, txCtx.db));
+        resp.onNext(future.get());
+        responded = true;
+        resp.onCompleted();
+      } catch (Exception e) {
+        // GrpcErrorMapper both classifies the failure (RecordNotFoundException -> NOT_FOUND, etc. - issue
+        // #7123) and passes an already-mapped StatusRuntimeException through unchanged (e.g.
+        // FAILED_PRECONDITION from requireTransactionStillActive) instead of masking it as INTERNAL.
+        if (!responded)
+          resp.onError(mapError(e, "LookupByRid"));
+      }
+      return;
+    }
+
+    try {
+      final Database db = getDatabase(req.getDatabase(), req.getCredentials());
+      resp.onNext(lookupByRidInternal(req, db));
+      responded = true;
+      resp.onCompleted();
+    } catch (Exception e) {
+      if (!responded)
+        resp.onError(mapError(e, "LookupByRid"));
+    }
+  }
+
+  private LookupByRidResponse lookupByRidInternal(final LookupByRidRequest req, final Database db) {
+    final String ridStr = req.getRid();
+    if (ridStr == null || ridStr.isBlank())
+      throw new IllegalArgumentException("rid is required");
+
+    final var el = db.lookupByRID(new RID(ridStr), true);
+
+    return LookupByRidResponse.newBuilder().setFound(true).setRecord(convertToGrpcRecord(el.getRecord(), db)).build();
+  }
+
+  @Override
+  public void updateRecord(final UpdateRecordRequest req, final StreamObserver<UpdateRecordResponse> resp) {
+    // Check for external transaction
+    final String incomingTxId = req.hasTransaction() ? req.getTransaction().getTransactionId() : null;
+    final TransactionContext txCtx;
+    try {
+      txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials());
+    } catch (final StatusRuntimeException e) {
+      resp.onError(e);
+      return;
+    }
+
+    if (isUnknownSuppliedTransaction(incomingTxId, txCtx)) {
+      // Non-blank transaction id the server no longer knows about (e.g. reaped): fail loudly instead of
+      // silently auto-committing this write outside the transaction the client believes it is in.
+      resp.onError(unknownTransactionStatus(incomingTxId).asException());
+      return;
+    }
+
+    // Issue #6756 (2): guards each catch below against calling onError once onNext has already handed a
+    // response to the observer - see the identical guard on executeCommand (#6192) / createRecord.
+    boolean responded = false;
+
+    if (txCtx != null) {
+      // External transaction — execute on its dedicated thread to maintain thread-local state
+      try {
+        final Future<UpdateRecordResponse> future =
+            submitToActiveTransaction(txCtx, () -> updateRecordInternal(req, txCtx.db));
+        resp.onNext(future.get());
+        responded = true;
+        resp.onCompleted();
+      } catch (Exception e) {
+        GrpcErrorMapper.logFailure(this, "ERROR in updateRecord (external tx)", e);
+        // GrpcErrorMapper both classifies the failure (RecordNotFoundException -> NOT_FOUND, etc. - issue
+        // #7123) and passes an already-mapped StatusRuntimeException through unchanged (e.g.
+        // FAILED_PRECONDITION from requireTransactionStillActive) instead of masking it as INTERNAL.
+        if (!responded)
+          resp.onError(mapError(e, "UpdateRecord"));
+      }
+      return;
+    }
+
+    // No external transaction — inline per-call handling
+    try {
+      final Database db = getDatabase(req.getDatabase(), req.getCredentials());
+      resp.onNext(updateRecordInternal(req, db));
+      responded = true;
+      resp.onCompleted();
+    } catch (Exception e) {
+      GrpcErrorMapper.logFailure(this, "ERROR in updateRecord", e);
+      if (!responded)
+        resp.onError(mapError(e, "UpdateRecord"));
+    }
+  }
+
+  private UpdateRecordResponse updateRecordInternal(final UpdateRecordRequest req, final Database db) {
+    boolean beganHere = false;
+
+    String ridStr = null;
+    try {
+      ridStr = req.getRid();
+
+      if (ridStr == null || ridStr.isEmpty())
+        throw new IllegalArgumentException("rid is required");
+
+      // Begin transaction if requested by inline tx flags (not external transaction)
+      final boolean hasTx = req.hasTransaction();
+      final var tx = hasTx ? req.getTransaction() : null;
+
+      if (hasTx && tx.getBegin()) {
+        db.begin();
+        beganHere = true;
+      } else if (!db.isTransactionActive()) {
+        db.begin();
+        beganHere = true;
+      }
+
+      // Lookup the record by RID. BaseRecord upgrades the stored identity to a DatabaseRID at construction, so modify()/getPageId() stay correct.
+      var el = db.lookupByRID(new RID(ridStr), true);
+
+      final var dbRef = db;
+      // What the engine answered to the save: false when a BeforeRecordUpdateListener vetoed it (issue #10084)
+      boolean applied = true;
+
+      // THE RECORD BY ITS IDENTITY, NOT ITS CONTENT: SEE LOG_SHOW_VALUES (#9984)
+      LogManager.instance().log(this, Level.FINE, "updateRecord(): el = %s; type = %s", summarizeJava(el), el.getRecordType());
+
+      if (el instanceof Vertex elAsVertex) {
+
+        LogManager.instance().log(this, Level.FINE, "updateRecord(): Processing Vertex ...");
+
+        // Get mutable view for updates (works for docs, vertices, edges)
+        MutableVertex mvertex = elAsVertex.modify();
+        // The values come from the request, not from the record read: no stale-read refusal (#8610)
+        mvertex.clearBasedOnStaleRead();
+
+        var dtype = db.getSchema().getType(mvertex.getTypeName());
+
+        // Apply updates
+
+        final Map<String, GrpcValue> props = req.hasRecord() ? req.getRecord().getPropertiesMap()
+            : req.hasPartial() ? req.getPartial().getPropertiesMap() : Collections.emptyMap();
+
+        // In full-replacement mode (oneof "record") remove the properties that are no longer present, so a
+        // client-side save() that dropped a property is mirrored on the server (matches the HTTP "update content"
+        // semantics). In partial mode (oneof "partial") only the provided keys are merged.
+        if (req.hasRecord()) {
+          for (final String existing : new ArrayList<>(mvertex.getPropertyNames()))
+            if (!props.containsKey(existing))
+              mvertex.remove(existing);
+        }
+
+        // Exclude ArcadeDB system fields during update
+
+        props.forEach((k, v) -> {
+          String key = k.trim().toLowerCase(Locale.ROOT);
+          if ("@rid".equals(key) || "@type".equals(key) || "@cat".equals(key)) {
+            // Skip internal fields to prevent accidental overwrites
+            LogManager.instance().log(this, Level.FINE, "Skipping internal field during update: %s", k);
+            return;
+          }
+          // Perform the update for user-defined fields
+          mvertex.set(k, toJavaForProperty(dbRef, mvertex, dtype, k, v));
+        });
+
+        applied = mvertex.saveReportingVeto();
+      } else if (el instanceof Document elAsDocument) {
+
+        LogManager.instance().log(this, Level.FINE, "updateRecord(): Processing Document ...");
+
+        MutableDocument mdoc = elAsDocument.modify();
+        // The values come from the request, not from the record read: no stale-read refusal (#8610)
+        mdoc.clearBasedOnStaleRead();
+
+        var dtype = db.getSchema().getType(mdoc.getTypeName());
+
+        // Apply updates
+
+        final Map<String, GrpcValue> props = req.hasRecord() ? req.getRecord().getPropertiesMap()
+            : req.hasPartial() ? req.getPartial().getPropertiesMap() : Collections.emptyMap();
+
+        // In full-replacement mode (oneof "record") remove the properties that are no longer present, so a
+        // client-side save() that dropped a property is mirrored on the server (matches the HTTP "update content"
+        // semantics). In partial mode (oneof "partial") only the provided keys are merged.
+        if (req.hasRecord()) {
+          for (final String existing : new ArrayList<>(mdoc.getPropertyNames()))
+            if (!props.containsKey(existing))
+              mdoc.remove(existing);
+        }
+
+        // Exclude ArcadeDB system fields during update
+
+        props.forEach((k, v) -> {
+          String key = k.trim().toLowerCase(Locale.ROOT);
+          if ("@rid".equals(key) || "@type".equals(key) || "@cat".equals(key)) {
+            // Skip internal fields to prevent accidental overwrites
+            LogManager.instance().log(this, Level.FINE, "Skipping internal field during update: %s", k);
+            return;
+          }
+          // Perform the update for user-defined fields
+          mdoc.set(k, toJavaForProperty(dbRef, mdoc, dtype, k, v));
+        });
+
+        applied = mdoc.saveReportingVeto();
+      }
+
+      // Commit/rollback with proper precedence (only for per-call transactions, not external)
+      if (beganHere) {
+        if (hasTx && tx.getRollback())
+          db.rollback();
+        else
+          db.commit();
+      }
+
+      // Both false for a vetoed update: the clients read success (RemoteGrpcDatabase.updateRecord() returns it) as "the record was updated"
+      return UpdateRecordResponse.newBuilder().setUpdated(applied).setSuccess(applied).build();
+    } catch (RecordNotFoundException e) {
+      if (beganHere) {
+        try { db.rollback(); } catch (Exception ignore) { }
+      }
+      throw e;
+    } catch (Exception e) {
+      // Not logged here: rethrown to updateRecord, which logs it once (issue #10943)
+      if (beganHere) {
+        try { db.rollback(); } catch (Exception ignore) { }
+      }
+      throw e;
+    }
+  }
+
+  @Override
+  public void deleteRecord(DeleteRecordRequest req, StreamObserver<DeleteRecordResponse> resp) {
+    // Check for external transaction
+    final String incomingTxId = req.hasTransaction() ? req.getTransaction().getTransactionId() : null;
+    final TransactionContext txCtx;
+    try {
+      txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials());
+    } catch (final StatusRuntimeException e) {
+      resp.onError(e);
+      return;
+    }
+
+    if (isUnknownSuppliedTransaction(incomingTxId, txCtx)) {
+      // Non-blank transaction id the server no longer knows about (e.g. reaped): fail loudly instead of
+      // silently auto-committing this write outside the transaction the client believes it is in.
+      resp.onError(unknownTransactionStatus(incomingTxId).asException());
+      return;
+    }
+
+    // Issue #6756 (2): guards each catch below against calling onError once onNext has already handed a
+    // response to the observer - see the identical guard on executeCommand (#6192) / createRecord.
+    boolean responded = false;
+
+    if (txCtx != null) {
+      // External transaction — execute on its dedicated thread to maintain thread-local state
+      try {
+        final Future<DeleteRecordResponse> future =
+            submitToActiveTransaction(txCtx, () -> deleteRecordInternal(req, txCtx.db));
+        resp.onNext(future.get());
+        responded = true;
+        resp.onCompleted();
+      } catch (Exception e) {
+        GrpcErrorMapper.logFailure(this, "ERROR in deleteRecord (external tx)", e);
+        // GrpcErrorMapper both classifies the failure (RecordNotFoundException -> NOT_FOUND, etc. - issue
+        // #7123) and passes an already-mapped StatusRuntimeException through unchanged (e.g.
+        // FAILED_PRECONDITION from requireTransactionStillActive) instead of masking it as INTERNAL.
+        if (!responded)
+          resp.onError(mapError(e, "DeleteRecord"));
+      }
+      return;
+    }
+
+    // No external transaction — inline per-call handling
+    try {
+      final Database db = getDatabase(req.getDatabase(), req.getCredentials());
+      resp.onNext(deleteRecordInternal(req, db));
+      responded = true;
+      resp.onCompleted();
+    } catch (Exception e) {
+      GrpcErrorMapper.logFailure(this, "ERROR in deleteRecord", e);
+      if (!responded)
+        resp.onError(mapError(e, "DeleteRecord"));
+    }
+  }
+
+  private DeleteRecordResponse deleteRecordInternal(final DeleteRecordRequest req, final Database db) {
+    final String ridStr = req.getRid();
+    if (ridStr == null || ridStr.isBlank())
+      throw new IllegalArgumentException("rid is required");
+
+    final boolean hasTx = req.hasTransaction();
+    final boolean beganHere;
+
+    if (hasTx && req.getTransaction().getBegin()) {
+      db.begin();
+      beganHere = true;
+    } else if (!db.isTransactionActive()) {
+      db.begin();
+      beganHere = true;
+    } else {
+      beganHere = false;
+    }
+
+    try {
+      final var el = db.lookupByRID(new RID(ridStr), false);
+      // what the engine answered, which el.delete() throws away: a delete a before-delete listener vetoed was replied as
+      // deleted, so the client counted it and returned normally (issue #10230)
+      final boolean deleted = ((DatabaseInternal) db).deleteRecordReportingVeto(el);
+
+      // committed even after a veto: the vetoed delete left nothing in the transaction, so the commit writes nothing
+      if (beganHere) {
+        if (hasTx && req.getTransaction().getRollback())
+          db.rollback();
+        else
+          db.commit();
+      }
+
+      // Both false for a vetoed delete, as for a vetoed update: the clients read either as "the record was deleted"
+      return DeleteRecordResponse.newBuilder().setSuccess(deleted).setDeleted(deleted).build();
+    } catch (Exception e) {
+      if (beganHere) {
+        try { db.rollback(); } catch (Exception ignore) { }
+      }
+      throw e;
+    }
+  }
+
+  @Override
+  public void executeQuery(ExecuteQueryRequest request, StreamObserver<ExecuteQueryResponse> responseObserver) {
+    // Force compression for streaming (usually beneficial)
+    CompressionAwareService.setResponseCompression(responseObserver, "gzip");
+
+    // If the client is inside an externally-managed transaction (started via beginTransaction RPC),
+    // route the query to that transaction's dedicated executor thread. ArcadeDB transactions are
+    // thread-bound: changes pending in the transaction (e.g. a record created via createRecord or
+    // executeCommand and not yet committed) are only visible to the thread that owns the
+    // transaction. Running the query on the gRPC worker thread would miss those in-flight
+    // changes and yield "Record not found" for a record the client just saved (issue #4260).
+    if (request.hasTransaction()) {
+      final String incomingTxId = request.getTransaction().getTransactionId();
+      LogManager.instance().log(this, Level.FINE, "executeQuery(): has Tx %s", incomingTxId);
+
+      final TransactionContext txCtx;
+      try {
+        txCtx = resolveAuthorizedTransaction(incomingTxId, request.getCredentials());
+      } catch (final StatusRuntimeException e) {
+        // Preserve the authz/authn status (PERMISSION_DENIED/UNAUTHENTICATED) instead of masking it.
+        responseObserver.onError(e);
+        return;
+      }
+      if (txCtx == null) {
+        // Unknown/expired transaction id is a client-side precondition failure, not a server fault, so the
+        // client can tell a programming error apart from an INTERNAL error.
+        responseObserver.onError(Status.FAILED_PRECONDITION
+            .withDescription("Query execution failed: Invalid transaction ID").asException());
+        return;
+      }
+
+      // Issue #6756 (2): guards the catch below against calling onError once onNext has already handed a
+      // response to the observer - see the identical guard on executeCommand (#6192) / createRecord.
+      boolean txResponded = false;
+      try {
+        final Future<ExecuteQueryResponse> future =
+            submitToActiveTransaction(txCtx, () -> executeQueryInternal(request, txCtx.db));
+        final ExecuteQueryResponse response = future.get();
+        responseObserver.onNext(response);
+        txResponded = true;
+        responseObserver.onCompleted();
+      } catch (Exception e) {
+        final Throwable cause = e instanceof ExecutionException && e.getCause() != null ? e.getCause() : e;
+        if (cause instanceof StatusRuntimeException sre) {
+          // Preserve an explicit gRPC status (e.g. RESOURCE_EXHAUSTED from the result cap, or the
+          // authz/authn status from getDatabase) instead of masking it as INTERNAL.
+          LogManager.instance().log(this, Level.FINE, "Query rejected: %s", sre, sre.getMessage());
+          if (!txResponded)
+            responseObserver.onError(sre);
+        } else {
+          GrpcErrorMapper.logFailure(this, "Error executing query", cause);
+          if (!txResponded)
+            responseObserver.onError(mapError(cause, "Query execution failed"));
+        }
+      }
+      return;
+    }
+
+    // No external transaction: run on the gRPC worker thread.
+    // Issue #6756 (2): guards each catch below against calling onError once onNext has already handed a
+    // response to the observer - see the identical guard on executeCommand (#6192) / createRecord.
+    boolean responded = false;
+    Database database = null;
+    try {
+      database = getDatabase(request.getDatabase(), request.getCredentials());
+      final ExecuteQueryResponse response = executeQueryInternal(request, database);
+      responseObserver.onNext(response);
+      responded = true;
+      responseObserver.onCompleted();
+    } catch (final StatusRuntimeException e) {
+      // Preserve the status code chosen by getDatabase (e.g. INVALID_ARGUMENT for a rejected
+      // database name, PERMISSION_DENIED/UNAUTHENTICATED for authz/authn failures) instead of
+      // masking it as INTERNAL.
+      LogManager.instance().log(this, Level.FINE, "Query rejected: %s", e, e.getMessage());
+      if (!responded)
+        responseObserver.onError(e);
+    } catch (Exception e) {
+      GrpcErrorMapper.logFailure(this, "Error executing query", e);
+      if (!responded)
+        responseObserver.onError(mapError(e, "Query execution failed"));
+    }
+  }
+
+  private ExecuteQueryResponse executeQueryInternal(final ExecuteQueryRequest request, final Database database) {
+    final QueryProfile profile = new QueryProfile();
+    QueryProfile.pushCurrent(profile);
+    ProtocolContext.set("grpc");
+    String profileLanguage = null;
+    try {
+      final long deserStart = System.nanoTime();
+      ProjectionConfig projectionConfig = getProjectionConfig(request);
+
+      LogManager.instance().log(this, Level.FINE, """
+              executeQuery(): projectionConfig.include = %s projectionConfig\
+              .mode = %s""",
+          projectionConfig.isInclude(),
+          projectionConfig.getEnc());
+
+      // Execute the query
+      long startTime = System.currentTimeMillis();
+
+      final String language = langOrDefault(request.getLanguage());
+      profileLanguage = language;
+
+      LogManager.instance().log(this, Level.FINE, "executeQuery(): language = %s query = %s", language, request.getQuery());
+
+      final Map<String, Object> queryParams = GrpcTypeConverter.convertParameters(request.getParametersMap());
+      profile.addDeserializationNanos(System.nanoTime() - deserStart);
+
+      final long engineStart = System.nanoTime();
+      long serializationAccum = 0L;
+      try (final ResultSet resultSet = database.query(language, request.getQuery(), queryParams)) {
+
+        LogManager.instance()
+            .log(this, Level.FINE, "executeQuery(): to get resultSet = %s", System.currentTimeMillis() - startTime);
+
+        // Build response
+        QueryResult.Builder resultBuilder = QueryResult.newBuilder();
+
+        // Process results
+        int count = 0;
+
+        // Bound the materialized response. An explicit positive limit at or below the configured cap is the
+        // client's own bound and is honored silently. The configured cap (when > 0) is otherwise a HARD ceiling:
+        // a client cannot bypass DoS protection by requesting a larger limit, and a result that exceeds the cap
+        // fails loudly with RESOURCE_EXHAUSTED - consistent with the MATERIALIZE_ALL stream path - instead of
+        // silently truncating and dropping data without telling the caller.
+        final int requestedLimit = request.getLimit();
+        final int configuredMax = serverConfiguration().getValueAsInteger(
+            GlobalConfiguration.SERVER_GRPC_QUERY_MAX_RESULT_ROWS);
+        final boolean capEnabled = configuredMax > 0;
+        // The client's explicit limit applies as its own bound only when it does not exceed the hard ceiling.
+        final boolean clientLimitWithinCap = requestedLimit > 0 && (!capEnabled || requestedLimit <= configuredMax);
+
+        LogManager.instance().log(this, Level.FINE, "executeQuery(): resultSet.size = %s",
+            resultSet.getExactSizeIfKnown());
+
+        while (resultSet.hasNext()) {
+
+          Result result = resultSet.next();
+
+          // THE ROW BY ITS SHAPE, NOT ITS CONTENT: SEE LOG_SHOW_VALUES (#9984)
+          if (LogManager.instance().isLoggable(this, Level.FINE))
+            LogManager.instance().log(this, Level.FINE, "executeQuery(): result = %s", summarizeResult(result));
+
+          final long serRowStart = System.nanoTime();
+          // Convert Result to GrpcRecord, preserving aliases and all properties
+          GrpcRecord grpcRecord = convertResultToGrpcRecord(result, database, projectionConfig);
+
+          LogManager.instance().log(this, Level.FINE, "executeQuery(): grpcRecord -> @rid = %s", grpcRecord.getRid());
+
+          resultBuilder.addRecords(grpcRecord);
+          serializationAccum += System.nanoTime() - serRowStart;
+
+          count++;
+
+          // Honor the client's explicit limit (guaranteed not to exceed the hard ceiling).
+          if (clientLimitWithinCap && count >= requestedLimit)
+            break;
+
+          // Hard ceiling reached with more rows still available: fail loudly so the caller is never silently
+          // truncated and cannot bypass the cap with an oversized limit.
+          if (capEnabled && count >= configuredMax && resultSet.hasNext())
+            throw Status.RESOURCE_EXHAUSTED
+                .withDescription("ExecuteQuery result exceeds the maximum of " + configuredMax
+                    + " rows (arcadedb.server.grpcQueryMaxResultRows); add a LIMIT or use StreamQuery with CURSOR/PAGED retrieval mode for large results")
+                .asRuntimeException();
+        }
+        profile.addEngineNanos(System.nanoTime() - engineStart - serializationAccum);
+
+        LogManager.instance().log(this, Level.FINE, "executeQuery(): count = %s", count);
+
+        final long serBuildStart = System.nanoTime();
+        resultBuilder.setTotalRecordsInBatch(count);
+
+        long executionTime = System.currentTimeMillis() - startTime;
+
+        ExecuteQueryResponse response = ExecuteQueryResponse.newBuilder().addResults(resultBuilder.build())
+            .setExecutionTimeMs(executionTime)
+            .build();
+        profile.addSerializationNanos(serializationAccum + (System.nanoTime() - serBuildStart));
+
+        LogManager.instance().log(this, Level.FINE, "executeQuery(): executionTime + response generation = %s",
+            executionTime);
+
+        return response;
+      }
+    } finally {
+      ProtocolContext.clear();
+      recordGrpcProfile("grpc.query", profile, database != null ? database.getName() : request.getDatabase(),
+          profileLanguage != null ? profileLanguage : request.getLanguage(), request.getQuery());
+      QueryProfile.popCurrent();
+    }
+  }
+
+  private @NonNull ProjectionConfig getProjectionConfig(ExecuteQueryRequest request) {
+    ProjectionConfig projectionConfig;
+    if (request.hasProjectionSettings()) {
+
+      var projectionSettings = request.getProjectionSettings();
+
+      final boolean includeProjections = projectionSettings.getIncludeProjections();
+      final var projMode = projectionSettings.getProjectionEncoding();
+
+      int softLimit = projectionSettings.hasSoftLimitBytes() ?
+          projectionSettings.getSoftLimitBytes().getValue() :
+          0; // choose your
+      // default
+      // or 0 =
+      // unlimited
+      projectionConfig = new ProjectionConfig(includeProjections, projMode, softLimit);
+    } else {
+
+      projectionConfig = new ProjectionConfig(true, ProjectionEncoding.PROJECTION_AS_JSON, 0);
+    }
+    return projectionConfig;
+  }
+
+  /**
+   * Maps the wire-protocol {@link TransactionIsolation} of a begin request to the engine
+   * {@link Database.TRANSACTION_ISOLATION_LEVEL}, or REFUSES it (issue #10386). The engine provides READ_COMMITTED and
+   * REPEATABLE_READ. READ_UNCOMMITTED is accepted and runs at READ_COMMITTED, a STRONGER level than asked for: it is the proto
+   * default, so every client that leaves the field unset sends it. SERIALIZABLE is refused, and so is a value this server does
+   * not know (a newer client's constant, which the generated code reads as UNRECOGNIZED): either would otherwise begin at a
+   * weaker level than the caller asked for, the one failure a client cannot detect. HTTP, SQL, openCypher and Postgres refuse
+   * the same way, with the same words. The level the transaction really runs at is reported back in
+   * {@code BeginTransactionResponse.effective_isolation} (issue #10322).
+   *
+   * @throws IllegalArgumentException when the engine cannot provide the requested level
+   */
+  private static Database.TRANSACTION_ISOLATION_LEVEL mapIsolationLevel(final BeginTransactionRequest request) {
+    final TransactionIsolation isolation = request.getIsolation();
+    return switch (isolation) {
+      case READ_UNCOMMITTED, READ_COMMITTED -> Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
+      case REPEATABLE_READ -> Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ;
+      case SERIALIZABLE -> throw IsolationLevels.refusal("'" + isolation.name() + "'");
+      case UNRECOGNIZED -> throw IsolationLevels.refusal("'" + request.getIsolationValue() + "'");
+    };
+  }
+
+  /**
+   * The wire-protocol value of the level an engine transaction runs at. The engine provides only these two levels.
+   */
+  private static TransactionIsolation toWireIsolation(final Database.TRANSACTION_ISOLATION_LEVEL level) {
+    return level == Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ ?
+        TransactionIsolation.REPEATABLE_READ :
+        TransactionIsolation.READ_COMMITTED;
+  }
+
+  @Override
+  public void beginTransaction(BeginTransactionRequest request,
+                               StreamObserver<BeginTransactionResponse> responseObserver) {
+    final String reqDb = request.getDatabase();
+    final String user = request.hasCredentials() ? request.getCredentials().getUsername() : null;
+
+    LogManager.instance()
+        .log(this, Level.FINE, "beginTransaction(): received request db=%s user=%s activeTxCount(before)=%s", reqDb,
+            user != null ? user : "<none>",
+            activeTransactions.size());
+
+    // Declare txCtx outside try block so we can clean it up on failure
+    TransactionContext txCtx = null;
+    // Track whether we hold a reserved concurrency slot so the failure path releases it exactly once.
+    boolean reserved = false;
+    String owner = null;
+    // Issue #6756 (2): guards the catch below against calling onError once onNext has already handed a
+    // response to the observer - see the identical guard on executeCommand (#6192) / createRecord.
+    boolean responded = false;
+
+    try {
+      final Database database = getDatabase(reqDb, request.getCredentials());
+
+      // Honor the isolation level requested by the client (defaults to READ_COMMITTED). This is required so that
+      // REPEATABLE_READ transactions track the version of the records they read and a write-write conflict raises a
+      // ConcurrentModificationException on commit, exactly as on HTTP (issue #4533). A level the engine cannot provide is
+      // refused here, once the caller is known to be allowed in and before a transaction slot or a thread is taken for it
+      // (issue #10386): it is a mistake of the caller, so it is answered as one and not logged as a server error.
+      final Database.TRANSACTION_ISOLATION_LEVEL isolationLevel;
+      try {
+        isolationLevel = mapIsolationLevel(request);
+      } catch (final IllegalArgumentException e) {
+        responseObserver.onError(Status.INVALID_ARGUMENT.withDescription(e.getMessage()).asException());
+        return;
+      }
+
+      LogManager.instance().log(this, Level.FINE, """
+              beginTransaction(): resolved database instance dbName=%s class=%s \
+              hash=%s""",
+          database != null ? database.getName() : "<null>", database != null ?
+              database.getClass().getSimpleName() : "<null>",
+          database != null ? System.identityHashCode(database) : 0);
+
+      // Generate transaction ID first so we can create the context
+      final String transactionId = generateTransactionId();
+
+      // Bind the transaction to the authenticated principal so a transaction-scoped RPC can later reject
+      // any caller other than the owner (getDatabase() above already authenticated/authorized this user).
+      owner = resolvedUsername(request.getCredentials());
+
+      // Enforce the concurrent-transaction caps BEFORE allocating the dedicated executor thread, so a
+      // beginTransaction flood is rejected without ever creating the thread it is trying to exhaust.
+      if (!tryReserveTransactionSlot(owner)) {
+        // Report the configured caps rather than live counts: tryReserveTransactionSlot has already rolled back its
+        // increments on rejection, so a live read here would be post-decrement and misleadingly below the cap.
+        LogManager.instance().log(this, Level.WARNING,
+            "beginTransaction(): rejected for principal=%s - concurrent transaction limit reached (caps: global=%s, perPrincipal=%s)",
+            owner != null ? owner : "<anonymous>", maxConcurrentTransactions, maxConcurrentTransactionsPerPrincipal);
+        responseObserver.onError(Status.RESOURCE_EXHAUSTED
+            .withDescription("Too many concurrent transactions; retry after committing or rolling back open transactions")
+            .asException());
+        return;
+      }
+      reserved = true;
+
+      // Create transaction context with dedicated executor thread
+      txCtx = new TransactionContext(database, transactionId, owner);
+
+      LogManager.instance().log(this, Level.FINE, """
+          beginTransaction(): calling database.begin() on dedicated thread \
+          for txId=%s""", transactionId);
+
+      // Begin transaction ON THE DEDICATED THREAD - this is critical because ArcadeDB
+      // transactions are thread-local
+      final String txOwner = owner;
+      // txCtx is cleared to null once the transaction is registered, so the task below cannot close over it.
+      final TransactionContext startedTxCtx = txCtx;
+      Future<?> beginFuture = txCtx.executor.submit(() -> {
+        // Initialize the DatabaseContext on this dedicated thread before any DB operation
+        DatabaseContext.INSTANCE.init((DatabaseInternal) database);
+
+        // Bind the principal that opened the transaction onto its dedicated thread. Every transaction-scoped RPC
+        // (executeCommand, executeQuery, createRecord, updateRecord, deleteRecord, ...) is later dispatched onto THIS
+        // thread, so without the binding they all ran with a null current user and the engine permission gates - which
+        // are deliberate no-ops when no user is bound - silently passed. That let a read-only caller run LANGUAGE js
+        // inside an external transaction and reach database.getSecurity().createUser(), escalating to server admin
+        // (GHSA-p29f-345w-4qwf; same defect class as GHSA-5j4x on the HTTP async worker and GHSA-6x73 on MCP).
+        // Binding once here is sufficient and permanent for the transaction's lifetime: the executor is single-threaded
+        // and dedicated to this transaction, resolveAuthorizedTransaction() rejects any caller other than the owner,
+        // and DatabaseContext.init() does not clear an already-bound user.
+        bindPrincipalToCurrentThread(database, txOwner);
+
+        // A client request, on a thread no listener callback runs on (issue #8363): see submitToActiveTransaction.
+        ProtocolContext.set(GRPC_PROTOCOL);
+        try {
+          database.begin(isolationLevel);
+        } finally {
+          ProtocolContext.clear();
+        }
+        // The client ends this transaction with its own Commit/Rollback: an HA replica runs its writes in it (issue #10040)
+        ((DatabaseInternal) database).getTransaction().setClientManaged(true);
+
+        // #8134: the engine's transaction object, taken on the thread whose DatabaseContext owns it and
+        // therefore the only thread that can see it. Held for the transaction's whole life so that every RPC
+        // dispatched onto this thread can sample the same counter, the way the HTTP handler samples the
+        // counter of the session's TransactionContext.
+        startedTxCtx.engineTransaction = ((DatabaseInternal) database).getTransactionIfExists();
+      });
+      beginFuture.get(); // Wait for begin to complete
+
+      // Register the transaction context. putIfAbsent (never plain put) so two concurrent begins can never
+      // silently overwrite one another's context; with UUID ids a collision is effectively impossible, so a
+      // non-null return is treated as an internal error. Roll back the transaction we just started on its
+      // own thread before failing so it does not leak.
+      final TransactionContext registered = txCtx;
+      final TransactionContext existing = activeTransactions.putIfAbsent(transactionId, registered);
+      if (existing != null) {
+        try {
+          registered.executor.submit(() -> database.rollback()).get();
+        } catch (final Exception rollbackError) {
+          LogManager.instance().log(this, Level.WARNING,
+              "Failed to roll back transaction after id collision for txId=%s", rollbackError, transactionId);
+        }
+        throw new IllegalStateException("Transaction id collision for id=" + transactionId);
+      }
+
+      // Registration succeeded: the reserved slot and the executor now belong to the live transaction, which is
+      // torn down (and its slot released) by commit/rollback/reap. Clear the local cleanup handles so the catch
+      // block below cannot double-release the slot or shut down the live transaction's executor.
+      txCtx = null;
+      reserved = false;
+
+      LogManager.instance()
+          .log(this, Level.FINE, "beginTransaction(): started txId=%s for db=%s activeTxCount(after)=%s", transactionId,
+              database != null ? database.getName() : "<null>", activeTransactions.size());
+
+      // Issue #10322: report the level the transaction REALLY runs at, read from the engine transaction rather than
+      // recomputed from the request, so a mapped (or a future, differently-mapped) request can never be mis-reported.
+      // Fully qualified because this class imports the gRPC-generated TransactionContext of the same simple name.
+      final com.arcadedb.database.TransactionContext engineTx = startedTxCtx.engineTransaction;
+      final TransactionIsolation effectiveIsolation = toWireIsolation(
+          engineTx != null ? engineTx.getIsolationLevel() : isolationLevel);
+      final BeginTransactionResponse response = BeginTransactionResponse.newBuilder().setTransactionId(transactionId)
+          .setTimestamp(System.currentTimeMillis()).setEffectiveIsolation(effectiveIsolation).build();
+
+      responseObserver.onNext(response);
+      responded = true;
+      responseObserver.onCompleted();
+    } catch (Throwable t) {
+      // Shutdown the executor if it was created but not registered (prevents thread leak)
+      if (txCtx != null) {
+        txCtx.shutdown();
+      }
+      // Release the reserved concurrency slot if the transaction never became live.
+      if (reserved) {
+        releaseTransactionSlot(owner);
+      }
+      Throwable cause = t instanceof ExecutionException && t.getCause() != null ? t.getCause() : t;
+      LogManager.instance()
+          .log(this, Level.FINE, "beginTransaction(): FAILED db=%s user=%s err=%s", reqDb, user != null ? user :
+                  "<none>",
+              cause.toString(), cause);
+      LogManager.instance().log(this, Level.SEVERE, "Error beginning transaction: %s", cause, cause.getMessage());
+      // Pass through an already-mapped status (e.g. UNAUTHENTICATED/PERMISSION_DENIED from getDatabase)
+      // instead of masking it as INTERNAL, and preserve the exception type for everything else.
+      if (!responded)
+        responseObserver.onError(mapError(cause, "Failed to begin transaction"));
+    }
+  }
+
+  @Override
+  public void commitTransaction(CommitTransactionRequest req, StreamObserver<CommitTransactionResponse> rsp) {
+    final String txId = req.getTransaction().getTransactionId();
+
+    LogManager.instance().log(this, Level.FINE, "commitTransaction(): received request txId=%s", txId);
+
+    if (txId == null || txId.isBlank()) {
+      LogManager.instance().log(this, Level.FINE, "commitTransaction(): missing/blank txId");
+      rsp.onError(Status.INVALID_ARGUMENT.withDescription("Missing transaction id").asException());
+      return;
+    }
+
+    // Peek (do NOT remove yet) so an unauthorized caller cannot evict the real owner's transaction.
+    final TransactionContext txCtx = lookupActiveTransaction(txId);
+
+    if (txCtx == null) {
+      // Idempotent no-op
+      LogManager.instance()
+          .log(this, Level.FINE, "commitTransaction(): no active tx for id=%s, responding committed=false", txId);
+      rsp.onNext(CommitTransactionResponse.newBuilder().setSuccess(true).setCommitted(false)
+          .setMessage("No active transaction for id=" + txId + " (already committed/rolled back?)").build());
+      rsp.onCompleted();
+      return;
+    }
+
+    // Enforce ownership + per-database authorization before mutating anything. A denied caller must not be
+    // able to commit (or, via the removal, disrupt) another user's transaction.
+    try {
+      authorizeTransactionAccess(txCtx, req.getCredentials());
+    } catch (final StatusRuntimeException e) {
+      rsp.onError(e);
+      return;
+    }
+
+    // Now atomically claim the transaction. remove(key, value) avoids double-commit races: if a concurrent
+    // commit/rollback/reaper already took it, treat this as the same idempotent no-op as an unknown id.
+    if (!activeTransactions.remove(txId, txCtx)) {
+      LogManager.instance()
+          .log(this, Level.FINE, "commitTransaction(): tx id=%s already claimed concurrently, responding committed=false",
+              txId);
+      rsp.onNext(CommitTransactionResponse.newBuilder().setSuccess(true).setCommitted(false)
+          .setMessage("No active transaction for id=" + txId + " (already committed/rolled back?)").build());
+      rsp.onCompleted();
+      return;
+    }
+
+    // Issue #6756 (2): guards the catch below against calling onError once onNext has already handed a
+    // response to the observer - see the identical guard on executeCommand (#6192) / createRecord.
+    boolean responded = false;
+
+    try {
+      LogManager.instance().log(this, Level.FINE, """
+          commitTransaction(): committing txId=%s on db=%s (on dedicated \
+          thread)""", txId, txCtx.db.getName());
+
+      // The commit is a gated RPC too: its slot goes with it to the transaction's thread (issue #10140), as in
+      // submitToActiveTransaction
+      final QueryAdmissionGate.Handoff admission = QueryAdmissionGate.getInstance().handOff();
+      // Execute commit ON THE SAME THREAD that began the transaction
+      Future<?> commitFuture = txCtx.executor.submit(() -> {
+        // A statement of this transaction was terminated while this commit waited behind it: what it wrote was rolled
+        // back, and nothing of the transaction is published (issue #9689)
+        if (txCtx.terminated)
+          throw new QueryTerminatedException(
+              "Transaction " + txId + " was ended: a statement running in it was terminated, and everything it wrote rolled back");
+        // A client request, on a thread no listener callback runs on (issue #8363): see submitToActiveTransaction.
+        ProtocolContext.set(GRPC_PROTOCOL);
+        try (final QueryAdmissionGate.Adoption ignored = admission.adopt()) {
+          txCtx.db.commit();
+        } finally {
+          ProtocolContext.clear();
+        }
+      });
+      commitFuture.get(); // Wait for commit to complete
+
+      LogManager.instance().log(this, Level.FINE, "commitTransaction(): commit OK txId=%s", txId);
+      rsp.onNext(CommitTransactionResponse.newBuilder().setSuccess(true).setCommitted(true).build());
+      responded = true;
+      rsp.onCompleted();
+    } catch (Throwable t) {
+      Throwable cause = t instanceof ExecutionException && t.getCause() != null ? t.getCause() : t;
+      LogManager.instance().log(this, Level.FINE, "commitTransaction(): commit FAILED txId=%s err=%s", txId,
+          cause.toString(), cause);
+      // tx is unusable; do not reinsert into the map. Map by the real cause type so a retryable
+      // ConcurrentModificationException/NeedRetryException stays ABORTED while a permanent commit-time
+      // DuplicatedKeyException becomes ALREADY_EXISTS (not retried forever), carrying the exception class
+      // name so the client rebuilds the exact type.
+      // Issue #6756 (2): guard against a concurrent client cancel making onCompleted() throw above and
+      // this catch calling onError on an already-closed call - see the identical guard on executeCommand
+      // (#6192) / createRecord.
+      if (!responded)
+        rsp.onError(mapError(cause, "Commit failed"));
+    } finally {
+      // The transaction was claimed above (removed from activeTransactions), so release its concurrency slot and
+      // shut the executor down exactly once here.
+      releaseTransactionSlot(txCtx.owner);
+      txCtx.shutdown();
+    }
+  }
+
+  @Override
+  public void rollbackTransaction(RollbackTransactionRequest req, StreamObserver<RollbackTransactionResponse> rsp) {
+    final String txId = req.getTransaction().getTransactionId();
+
+    LogManager.instance().log(this, Level.FINE, "rollbackTransaction(): received request txId=%s", txId);
+
+    if (txId == null || txId.isBlank()) {
+      LogManager.instance().log(this, Level.FINE, "rollbackTransaction(): missing/blank txId");
+      rsp.onError(Status.INVALID_ARGUMENT.withDescription("Missing transaction id").asException());
+      return;
+    }
+
+    // Peek (do NOT remove yet) so an unauthorized caller cannot evict the real owner's transaction.
+    final TransactionContext txCtx = lookupActiveTransaction(txId);
+
+    if (txCtx == null) {
+      LogManager.instance()
+          .log(this, Level.FINE, "rollbackTransaction(): no active tx for id=%s, responding rolledBack=false", txId);
+      rsp.onNext(RollbackTransactionResponse.newBuilder().setSuccess(true).setRolledBack(false)
+          .setMessage("No active transaction for id=" + txId + " (already committed/rolled back?)").build());
+      rsp.onCompleted();
+      return;
+    }
+
+    // Enforce ownership + per-database authorization before mutating anything.
+    try {
+      authorizeTransactionAccess(txCtx, req.getCredentials());
+    } catch (final StatusRuntimeException e) {
+      rsp.onError(e);
+      return;
+    }
+
+    // Atomically claim the transaction; if a concurrent commit/rollback/reaper already took it, treat this
+    // as the same idempotent no-op as an unknown id.
+    if (!activeTransactions.remove(txId, txCtx)) {
+      LogManager.instance()
+          .log(this, Level.FINE, "rollbackTransaction(): tx id=%s already claimed concurrently, responding rolledBack=false",
+              txId);
+      rsp.onNext(RollbackTransactionResponse.newBuilder().setSuccess(true).setRolledBack(false)
+          .setMessage("No active transaction for id=" + txId + " (already committed/rolled back?)").build());
+      rsp.onCompleted();
+      return;
+    }
+
+    // Issue #6756 (2): guards the catch below against calling onError once onNext has already handed a
+    // response to the observer - see the identical guard on executeCommand (#6192) / createRecord.
+    boolean responded = false;
+
+    try {
+      LogManager.instance().log(this, Level.FINE, """
+          rollbackTransaction(): rolling back txId=%s on db=%s (on dedicated\
+           thread)""", txId, txCtx.db.getName());
+
+      // Execute rollback ON THE SAME THREAD that began the transaction
+      Future<?> rollbackFuture = txCtx.executor.submit(() -> {
+        txCtx.db.rollback();
+      });
+      rollbackFuture.get(); // Wait for rollback to complete
+
+      LogManager.instance().log(this, Level.FINE, "rollbackTransaction(): rollback OK txId=%s", txId);
+      rsp.onNext(RollbackTransactionResponse.newBuilder().setSuccess(true).setRolledBack(true).build());
+      responded = true;
+      rsp.onCompleted();
+    } catch (Throwable t) {
+      Throwable cause = t instanceof ExecutionException && t.getCause() != null ? t.getCause() : t;
+      LogManager.instance().log(this, Level.FINE, "rollbackTransaction(): rollback FAILED txId=%s err=%s", txId,
+          cause.toString(), cause);
+      if (!responded)
+        rsp.onError(Status.ABORTED.withDescription(concealable("Rollback failed", cause)).asException());
+    } finally {
+      // The transaction was claimed above (removed from activeTransactions), so release its concurrency slot and
+      // shut the executor down exactly once here.
+      releaseTransactionSlot(txCtx.owner);
+      txCtx.shutdown();
+    }
+  }
+
+  @Override
+  public void streamQuery(StreamQueryRequest request, StreamObserver<QueryResult> responseObserver) {
+    final QueryProfile profile = new QueryProfile();
+    QueryProfile.pushCurrent(profile);
+    final long engineStart = System.nanoTime();
+    final AtomicBoolean cancelled = new AtomicBoolean(false);
+    // Distinguishes a server-induced write timeout (we gave up on a healthy-but-slow client) from a genuine
+    // client cancel: only the former should surface an explicit DEADLINE_EXCEEDED terminal to the client.
+    final AtomicBoolean serverTimedOut = new AtomicBoolean(false);
+
+    Database db = null;
+    boolean beganHere = false;
+    String profileLanguage = null;
+    // Set before every terminal in the try; `cancelled` is set asynchronously and cannot guard a throwing terminal.
+    boolean terminated = false;
+
+    ProtocolContext.set("grpc");
+    try {
+      final ProjectionConfig projectionConfig = getProjectionConfigFromRequest(request);
+
+      final ServerCallStreamObserver<QueryResult> scso = (ServerCallStreamObserver<QueryResult>) responseObserver;
+      scso.setOnCancelHandler(() -> cancelled.set(true));
+
+      final int batchSize = Math.max(1, request.getBatchSize());
+      final String language = langOrDefault(request.getLanguage());
+      profileLanguage = language;
+
+      final boolean hasTx = request.hasTransaction();
+      final var tx = hasTx ? request.getTransaction() : null;
+      final String incomingTxId = hasTx ? tx.getTransactionId() : null;
+
+      // If the client is inside an externally-managed transaction (started via BeginTransaction), route the
+      // whole stream to that transaction's dedicated executor thread. ArcadeDB transactions are thread-bound,
+      // so a stream running on the gRPC worker thread would miss the transaction's own uncommitted writes -
+      // the streaming analogue of the #4260 executeQuery fix. A non-blank id that no longer resolves (e.g.
+      // reaped) is rejected instead of silently running as a throwaway read.
+      final TransactionContext txCtx;
+      try {
+        txCtx = resolveAuthorizedTransaction(incomingTxId, request.getCredentials());
+      } catch (final StatusRuntimeException e) {
+        terminated = true;
+        responseObserver.onError(e);
+        return;
+      }
+      if (isUnknownSuppliedTransaction(incomingTxId, txCtx)) {
+        terminated = true;
+        responseObserver.onError(unknownTransactionStatus(incomingTxId).asException());
+        return;
+      }
+
+      if (txCtx != null) {
+        db = txCtx.db;
+        final Database streamDb = db;
+        // The transaction lifecycle (begin/commit/rollback) stays with the Begin/Commit/Rollback RPCs, exactly
+        // like executeQuery - do NOT begin or commit a throwaway read tx here.
+        final Future<?> future = submitToActiveTransaction(txCtx, () -> {
+          dispatchStream(streamDb, request, batchSize, scso, cancelled, serverTimedOut, projectionConfig, language);
+          return null;
+        });
+        try {
+          future.get();
+        } catch (final InterruptedException ie) {
+          // Restore the interrupt status and surface an explicit CANCELLED terminal rather than letting the
+          // outer catch mask it as a generic INTERNAL error with the interrupt flag swallowed.
+          Thread.currentThread().interrupt();
+          terminated = true;
+          // The executor is still iterating the result set: stop it at its next batch boundary instead of letting it
+          // write into the call this CANCELLED terminal closes (issue #8752). Not future.cancel(true): an interrupt
+          // aimed at the transaction's thread would hit its file I/O
+          // Flagged BEFORE taking the monitor: monitors are not fair, so a producer sending in a tight loop could
+          // otherwise keep winning it and write the whole rest of the result set before this handler gets in
+          stopInTransactionStream(future, cancelled);
+          synchronized (scso) {
+            responseObserver.onError(
+                Status.CANCELLED.withDescription("Stream query execution was interrupted").asRuntimeException());
+          }
+          return;
+        } catch (final ExecutionException ee) {
+          final Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+          if (cause instanceof RuntimeException re)
+            throw re;
+          if (cause instanceof Error err)
+            throw err;
+          throw new RuntimeException(cause);
+        }
+
+        if (cancelled.get()) {
+          if (serverTimedOut.get()) {
+            terminated = true;
+            sendStreamWriteTimeout(scso);
+          }
+          return; // terminal already sent (DEADLINE_EXCEEDED) or intentionally omitted (client cancel)
+        }
+        terminated = true;
+        scso.onCompleted();
+        return;
+      }
+
+      // No external transaction: run on the gRPC worker thread against a pooled database handle.
+      db = getDatabase(request.getDatabase(), request.getCredentials());
+
+      // --- TX begin if requested ---
+      if (hasTx && tx.getBegin()) {
+        db.begin();
+        beganHere = true;
+      }
+
+      // --- Dispatch on mode (helpers do NOT manage transactions) ---
+      dispatchStream(db, request, batchSize, scso, cancelled, serverTimedOut, projectionConfig, language);
+
+      // If the client cancelled mid-stream, choose rollback unless caller explicitly
+      // asked to commit/rollback.
+      if (cancelled.get()) {
+        // A server-induced write timeout is not a client cancel: the client transport is healthy, we gave up
+        // on it. Surface an explicit DEADLINE_EXCEEDED first (before the best-effort rollback, so the client is
+        // always signaled even if rollback fails) so it fails fast instead of blocking on its own deadline. A
+        // genuine client cancel needs no terminal - its transport is already tearing down.
+        if (serverTimedOut.get()) {
+          terminated = true;
+          // Never throws, so the transaction outcome below is still applied.
+          sendStreamWriteTimeout(scso);
+        }
+        if (hasTx) {
+          if (tx.getRollback()) {
+            db.rollback();
+          } else if (tx.getCommit()) {
+            db.commit(); // caller explicitly wanted commit even if they cancelled
+          } else if (beganHere) {
+            db.rollback(); // safe default on cancellation
+          }
+        }
+        return; // terminal already sent (DEADLINE_EXCEEDED) or intentionally omitted (client cancel)
+      }
+
+      // --- TX end (normal path) — precedence: rollback > commit > begin-only ⇒
+      // commit ---
+      if (hasTx) {
+        if (tx.getRollback()) {
+          db.rollback();
+        } else if (tx.getCommit()) {
+          db.commit();
+        } else if (beganHere) {
+          db.commit();
+        }
+      }
+
+      terminated = true;
+      scso.onCompleted();
+
+    } catch (Exception e) {
+      // Best-effort rollback only if we began here and there wasn't an explicit
+      // commit/rollback
+      try {
+        if (beganHere && db != null) {
+          if (request.hasTransaction()) {
+            var tx = request.getTransaction();
+            if (!tx.getCommit() && !tx.getRollback())
+              db.rollback();
+          } else {
+            db.rollback();
+          }
+        }
+      } catch (Exception ignore) {
+        /* no-op */
+      }
+
+      if (terminated)
+        // A terminal was already sent (or attempted): never send a second one on a closed call.
+        logFailureAfterTerminal("Stream query", e);
+      else if (!cancelled.get())
+        // GrpcErrorMapper both classifies the failure (a SQL syntax error, a missing type, etc. - issue
+        // #7123) and passes an already-mapped StatusRuntimeException through unchanged (e.g.
+        // RESOURCE_EXHAUSTED from the MATERIALIZE_ALL cap) instead of masking it as INTERNAL.
+        sendFinalError(responseObserver, mapError(e, "Stream query failed"), "Stream query");
+    } finally {
+      // Stream endpoints mix engine iteration and row serialization throughout; expose the
+      // total cost as engineNanos so the Server Profiler still captures query-level metrics.
+      profile.addEngineNanos(System.nanoTime() - engineStart - profile.getEngineNanos());
+      recordGrpcProfile("grpc.stream", profile, db != null ? db.getName() : request.getDatabase(),
+          profileLanguage != null ? profileLanguage : request.getLanguage(), request.getQuery());
+      QueryProfile.popCurrent();
+      ProtocolContext.clear();
+    }
+  }
+
+  /**
+   * Dispatches a stream to the retrieval-mode-specific helper. The helpers do NOT manage transactions; the
+   * caller owns begin/commit/rollback (or, for an externally-managed transaction, leaves the lifecycle to the
+   * Begin/Commit/Rollback RPCs). PAGED mode uses SQL-specific SKIP/LIMIT wrapping, so it falls back to CURSOR
+   * for non-SQL languages.
+   */
+  private void dispatchStream(final Database db, final StreamQueryRequest request, final int batchSize,
+      final ServerCallStreamObserver<QueryResult> scso, final AtomicBoolean cancelled,
+      final AtomicBoolean serverTimedOut, final ProjectionConfig projectionConfig, final String language) {
+    switch (request.getRetrievalMode()) {
+      case MATERIALIZE_ALL -> streamMaterialized(db, request, batchSize, scso, cancelled, serverTimedOut, projectionConfig, language);
+      case PAGED -> {
+        if (!"sql".equalsIgnoreCase(language))
+          streamCursor(db, request, batchSize, scso, cancelled, serverTimedOut, projectionConfig, language);
+        else
+          streamPaged(db, request, batchSize, scso, cancelled, serverTimedOut, projectionConfig, language);
+      }
+      case CURSOR -> streamCursor(db, request, batchSize, scso, cancelled, serverTimedOut, projectionConfig, language);
+      default -> streamCursor(db, request, batchSize, scso, cancelled, serverTimedOut, projectionConfig, language);
+    }
+  }
+
+  /**
+   * Mode 1 (existing behavior-ish): run once and iterate results, batching as we
+   * go.
+   */
+  private void streamCursor(Database db, StreamQueryRequest request, int batchSize,
+                            ServerCallStreamObserver<QueryResult> scso,
+                            AtomicBoolean cancelled, AtomicBoolean serverTimedOut, ProjectionConfig projectionConfig, String language) {
+
+    long running = 0L;
+
+    QueryResult.Builder batch = QueryResult.newBuilder();
+    int inBatch = 0;
+    // A completed full batch is held back one step: it is emitted (non-terminal) only once the next row
+    // proves more data follows; otherwise it is the terminal batch and is marked is_last_batch=true at the
+    // end. This keeps is_last_batch correct when the total row count is an exact multiple of batchSize
+    // (previously the final full batch went out with is_last_batch=false and no terminal followed).
+    QueryResult pending = null;
+
+    try (ResultSet rs = db.query(language, request.getQuery(),
+        GrpcTypeConverter.convertParameters(request.getParametersMap()))) {
+
+      while (rs.hasNext()) {
+
+        if (cancelled.get())
+          return;
+        waitUntilReady(scso, cancelled, serverTimedOut);
+        // The wait may have just flagged a server timeout (or observed a client cancel); bail out before
+        // converting/emitting another row against an aborted stream.
+        if (cancelled.get())
+          return;
+
+        Result r = rs.next();
+
+        // Another row follows, so any held-back full batch is definitely not the last: flush it now.
+        if (pending != null) {
+          safeOnNext(scso, cancelled, pending);
+          pending = null;
+        }
+
+        if (r.isElement()) {
+          batch.addRecords(convertToGrpcRecord(r.getElement().get(), db));
+        } else {
+          GrpcRecord.Builder rb = GrpcRecord.newBuilder();
+          for (String p : r.getPropertyNames())
+            rb.putProperties(p, convertPropToGrpcValue(p, r, projectionConfig)); // overload below
+          batch.addRecords(rb.build());
+        }
+
+        inBatch++;
+        running++;
+
+        if (inBatch >= batchSize) {
+          pending = batch.setTotalRecordsInBatch(inBatch).setRunningTotalEmitted(running).setIsLastBatch(false).build();
+          batch = QueryResult.newBuilder();
+          inBatch = 0;
+        }
+      }
+    }
+
+    if (cancelled.get())
+      return;
+
+    if (inBatch > 0) {
+      // Trailing partial batch is the terminal batch.
+      safeOnNext(scso, cancelled,
+          batch.setTotalRecordsInBatch(inBatch).setRunningTotalEmitted(running).setIsLastBatch(true).build());
+    } else if (pending != null) {
+      // Exact-multiple boundary: the last full batch is the terminal batch.
+      safeOnNext(scso, cancelled, pending.toBuilder().setIsLastBatch(true).build());
+    }
+  }
+
+  /**
+   * Mode 2: materialize everything first (simple, but can be memory-heavy).
+   *
+   * @param projectionConfig
+   */
+  private void streamMaterialized(Database db, StreamQueryRequest request, int batchSize,
+                                  ServerCallStreamObserver<QueryResult> scso,
+                                  AtomicBoolean cancelled, AtomicBoolean serverTimedOut, ProjectionConfig projectionConfig, String language) {
+
+    final List<GrpcRecord> all = new ArrayList<>();
+
+    // MATERIALIZE_ALL buffers the whole result before emitting, so bound it: a limitless query in this mode
+    // would otherwise build an unbounded list and exhaust heap (DoS). Exceeding the cap fails the call with
+    // RESOURCE_EXHAUSTED so the client can fall back to CURSOR/PAGED streaming.
+    final int maxMaterializedRows = serverConfiguration().getValueAsInteger(
+        GlobalConfiguration.SERVER_GRPC_STREAM_MAX_MATERIALIZED_ROWS);
+
+    try (ResultSet rs = db.query(language, request.getQuery(),
+        GrpcTypeConverter.convertParameters(request.getParametersMap()))) {
+
+      while (rs.hasNext()) {
+        if (cancelled.get())
+          return;
+
+        Result r = rs.next();
+
+        if (r.isElement()) {
+
+          all.add(convertToGrpcRecord(r.getElement().get(), db));
+        } else {
+
+          GrpcRecord.Builder rb = GrpcRecord.newBuilder();
+
+          for (String p : r.getPropertyNames()) {
+            rb.putProperties(p, convertPropToGrpcValue(p, r, projectionConfig)); // overload below
+          }
+
+          all.add(rb.build());
+        }
+
+        if (maxMaterializedRows > 0 && all.size() > maxMaterializedRows) {
+          throw Status.RESOURCE_EXHAUSTED
+              .withDescription("MATERIALIZE_ALL result exceeds the maximum of " + maxMaterializedRows
+                  + " buffered rows (arcadedb.server.grpcStreamMaxMaterializedRows); use CURSOR or PAGED retrieval mode for large results")
+              .asRuntimeException();
+        }
+      }
+    }
+
+    long running = 0L;
+    for (int i = 0; i < all.size(); i += batchSize) {
+      if (cancelled.get())
+        return;
+      waitUntilReady(scso, cancelled, serverTimedOut);
+      // The wait may have just flagged a server timeout (or observed a client cancel); bail out before
+      // building/emitting another batch against an aborted stream.
+      if (cancelled.get())
+        return;
+
+      int end = Math.min(i + batchSize, all.size());
+      QueryResult.Builder b = QueryResult.newBuilder();
+      for (int j = i; j < end; j++)
+        b.addRecords(all.get(j));
+
+      running += end - i;
+      safeOnNext(scso, cancelled,
+          b.setTotalRecordsInBatch(end - i).setRunningTotalEmitted(running).setIsLastBatch(end == all.size()).build());
+    }
+  }
+
+  /**
+   * Mode 3: only fetch one page's worth of rows per emission via LIMIT/SKIP.
+   *
+   * @param projectionConfig
+   */
+  private void streamPaged(Database db, StreamQueryRequest request, int batchSize,
+                           ServerCallStreamObserver<QueryResult> scso,
+                           AtomicBoolean cancelled, AtomicBoolean serverTimedOut, ProjectionConfig projectionConfig, String language) {
+
+    // PERF-3: convert the request parameters once - only the per-page _skip/_limit change between pages, so
+    // rebuilding convertParameters() and a wrapping map on every page is wasted work.
+    final Map<String, Object> baseParams = GrpcTypeConverter.convertParameters(request.getParametersMap());
+
+    // PAGED wraps the query with reserved :_skip / :_limit bind parameters. If the caller already binds those
+    // names, the wrapper would silently overwrite them and corrupt paging: reject with a clear error instead.
+    if (baseParams.containsKey("_skip") || baseParams.containsKey("_limit"))
+      throw Status.INVALID_ARGUMENT
+          .withDescription(
+              "PAGED retrieval mode reserves the parameter names '_skip' and '_limit'; rename the conflicting query parameter or use CURSOR retrieval mode")
+          .asRuntimeException();
+
+    final String pagedSql = wrapWithSkipLimit(db, request.getQuery()); // see helper below
+    int offset = 0;
+    long running = 0L;
+    // A full page is held back one step so the terminal page carries is_last_batch=true even when the total
+    // row count is an exact multiple of batchSize (previously the last full page went out with
+    // is_last_batch=false and the empty probe page returned without a terminal). Mirrors streamCursor.
+    QueryResult pending = null;
+
+    while (true) {
+      if (cancelled.get())
+        return;
+      waitUntilReady(scso, cancelled, serverTimedOut);
+      // The wait may have just flagged a server timeout (or observed a client cancel); bail out before
+      // running/emitting another page against an aborted stream.
+      if (cancelled.get())
+        return;
+
+      final Map<String, Object> params = new HashMap<>(baseParams);
+      params.put("_skip", offset);
+      params.put("_limit", batchSize);
+
+      int count = 0;
+      QueryResult.Builder b = QueryResult.newBuilder();
+
+      try (ResultSet rs = db.query(language, pagedSql, params)) {
+        while (rs.hasNext()) {
+          if (cancelled.get())
+            return;
+
+          Result r = rs.next();
+
+          if (r.isElement()) {
+
+            b.addRecords(convertToGrpcRecord(r.getElement().get(), db));
+            count++;
+          } else {
+
+            GrpcRecord.Builder rb = GrpcRecord.newBuilder();
+
+            for (String p : r.getPropertyNames()) {
+              rb.putProperties(p, convertPropToGrpcValue(p, r, projectionConfig)); // overload below
+            }
+
+            b.addRecords(rb.build());
+            count++;
+          }
+        }
+      }
+
+      if (count == 0) {
+        // No more rows. A held-back full page (exact-multiple boundary) is the terminal page.
+        if (pending != null)
+          safeOnNext(scso, cancelled, pending.toBuilder().setIsLastBatch(true).build());
+        return; // no more rows
+      }
+
+      // This page has rows, so any held-back full page is definitely not the last: flush it now.
+      if (pending != null) {
+        safeOnNext(scso, cancelled, pending);
+        pending = null;
+      }
+
+      running += count;
+      final boolean last = count < batchSize;
+      final QueryResult page = b.setTotalRecordsInBatch(count).setRunningTotalEmitted(running).setIsLastBatch(last).build();
+
+      if (last) {
+        // Partial page - definitely the last one.
+        safeOnNext(scso, cancelled, page);
+        return;
+      }
+
+      // Full page - might be terminal if the next page turns out to be empty; hold it back.
+      pending = page;
+      offset += batchSize;
+    }
+  }
+
+  private ProjectionConfig getProjectionConfigFromRequest(StreamQueryRequest request) {
+
+    ProjectionConfig projectionConfig = null;
+
+    if (request.hasProjectionSettings()) {
+
+      var projectionSettings = request.getProjectionSettings();
+
+      final boolean includeProjections = projectionSettings.getIncludeProjections();
+      final var projMode = projectionSettings.getProjectionEncoding();
+
+      int softLimit = projectionSettings.hasSoftLimitBytes() ? projectionSettings.getSoftLimitBytes().getValue() : 0; // choose your
+      // default
+      // or 0 = unlimited
+      projectionConfig = new ProjectionConfig(includeProjections, projMode, softLimit);
+    } else {
+
+      projectionConfig = new ProjectionConfig(true, ProjectionEncoding.PROJECTION_AS_JSON, 0);
+    }
+
+    return projectionConfig;
+  }
+
+  /**
+   * Wraps arbitrary SQL so the per-page SKIP/LIMIT can be injected outside it, without disturbing any SKIP/LIMIT the
+   * caller wrote.
+   * <p>
+   * Paging is only sound over a deterministic order, so the wrapper adds {@code ORDER BY @rid} - but only when the
+   * caller expressed no order of its own. A caller-supplied {@code ORDER BY} lives inside the sub-query, which emits
+   * its rows already sorted, and the wrapper preserves that order precisely by adding no {@code ORDER BY} of its own:
+   * re-sorting on the outside used to discard the requested order silently, and could not be repaired by re-stating
+   * the caller's terms outside either, because a projection ({@code SELECT name FROM Doc ORDER BY createdAt}) leaves
+   * neither the sort key nor {@code @rid} visible to the outer statement (issue #7029).
+   * <p>
+   * When the caller orders by a key that is not unique, rows that tie may still move between pages from one page
+   * query to the next; adding a unique tie-break such as {@code @rid} to the query's own ORDER BY is the caller's
+   * call to make, exactly as it would be against any other paged API.
+   */
+  private String wrapWithSkipLimit(final Database db, final String originalSql) {
+    final String outerOrderBy = hasOrderBy(db, originalSql) ? "" : " ORDER BY @rid";
+    return "SELECT FROM (" + originalSql + ")" + outerOrderBy + " SKIP :_skip LIMIT :_limit";
+  }
+
+  /**
+   * Reports whether an SQL statement carries its own ORDER BY. Parsing goes through the database statement cache, so
+   * the answer costs one parse per distinct query text rather than one per page. It is not free: the cache is keyed by
+   * the exact SQL string, and the pages execute the *wrapped* statement, so that is a second entry and a second parse.
+   * One extra parse per distinct PAGED query is the price of not silently discarding the caller's ordering.
+   * <p>
+   * SELECT and MATCH are the two statement shapes in this dialect that can carry an ORDER BY, and they do not share
+   * an accessor for it, so both are asked. A statement that does not parse, or that is neither of those, is reported
+   * as unordered and gets the {@code @rid} wrapper: the page query would fail on execution anyway, and the caller
+   * gets the same error it would have got without the wrapper.
+   */
+  private boolean hasOrderBy(final Database db, final String sql) {
+    try {
+      // the parameterized lookup (issue #8307): whether there is an ORDER BY does not depend on the literal values
+      final Statement statement = ((DatabaseInternal) db).getStatementCache().getParameterized(sql).statement();
+
+      final OrderBy orderBy;
+      if (statement instanceof SelectStatement select)
+        orderBy = select.getOrderBy();
+      else if (statement instanceof MatchStatement match)
+        orderBy = match.getOrderBy();
+      else
+        orderBy = null;
+
+      return orderBy != null && orderBy.getItems() != null && !orderBy.getItems().isEmpty();
+    } catch (final Exception e) {
+      LogManager.instance()
+          .log(this, Level.FINE, "Could not parse the query to look for an ORDER BY, paging by @rid: %s", e, sql);
+    }
+    return false;
+  }
+
+  private void safeOnNext(ServerCallStreamObserver<QueryResult> scso, AtomicBoolean cancelled, QueryResult payload) {
+    // Check and send under the call's monitor, which the interruption terminal also takes: a producer cannot be
+    // inside onNext while the handler closes the call (issue #8752)
+    synchronized (scso) {
+      if (cancelled.get())
+        return;
+      try {
+        scso.onNext(payload);
+      } catch (StatusRuntimeException e) {
+        if (e.getStatus().getCode() == Status.Code.CANCELLED) {
+          cancelled.set(true);
+          return;
+        }
+        throw e;
+      }
+    }
+  }
+
+  private void waitUntilReady(ServerCallStreamObserver<?> scso, AtomicBoolean cancelled, AtomicBoolean serverTimedOut) {
+    // Honor transport readiness, but bound the wait: a slow or abandoned client must not pin this worker
+    // thread (and the open ResultSet/transaction) indefinitely.
+    final long timeoutMs = serverConfiguration().getValueAsLong(GlobalConfiguration.SERVER_GRPC_STREAM_WRITE_TIMEOUT_MS);
+    if (!awaitTransportReady(scso::isReady, cancelled, timeoutMs)) {
+      // Not ready: either the caller already cancelled, or we hit the deadline / were interrupted. In the
+      // latter case mark the stream cancelled so the surrounding loop stops, rolls back, and releases the
+      // ResultSet/transaction instead of busy-waiting forever, and flag it as a server-induced timeout so the
+      // caller surfaces an explicit DEADLINE_EXCEEDED to the client rather than silently dropping the stream.
+      if (!cancelled.get()) {
+        serverTimedOut.set(true);
+        cancelled.set(true);
+        LogManager.instance().log(this, Level.WARNING,
+            "gRPC stream aborted: client transport not ready within %d ms (slow or abandoned consumer)", timeoutMs);
+      }
+    }
+  }
+
+  /**
+   * Waits for {@code ready} to report {@code true}, bounded by {@code timeoutMs}. Returns {@code true} only if
+   * the transport became ready; returns {@code false} if {@code cancelled} is set, the deadline elapses, or the
+   * thread is interrupted. A non-positive {@code timeoutMs} means wait indefinitely (legacy behavior).
+   *
+   * <p>Extracted from {@link #waitUntilReady} so the deadline can be unit-tested without a live gRPC transport.
+   */
+  static boolean awaitTransportReady(final BooleanSupplier ready, final AtomicBoolean cancelled, final long timeoutMs) {
+    if (ready.getAsBoolean())
+      return true;
+    // Use a monotonic clock for the deadline: System.nanoTime() is immune to wall-clock adjustments (NTP/manual)
+    // and the elapsed-since-start comparison avoids the overflow a large System.currentTimeMillis()+timeoutMs sum
+    // could otherwise produce.
+    final long startNanos = System.nanoTime();
+    final long timeoutNanos = timeoutMs > 0 ? TimeUnit.MILLISECONDS.toNanos(timeoutMs) : Long.MAX_VALUE;
+    while (!ready.getAsBoolean()) {
+      if (cancelled.get())
+        return false;
+      if (timeoutMs > 0 && (System.nanoTime() - startNanos) >= timeoutNanos)
+        return false;
+      // avoid burning CPU:
+      try {
+        Thread.sleep(1);
+      } catch (final InterruptedException ie) {
+        Thread.currentThread().interrupt();
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // --- 1) Unary bulk ---
+  @Override
+  public void bulkInsert(BulkInsertRequest req, StreamObserver<InsertSummary> resp) {
+    final long started = System.currentTimeMillis();
+
+    // Issue #6756 (2): guards every catch below against calling onError once onNext has already handed a
+    // response to the observer - see the identical guard on executeCommand (#6192) / createRecord.
+    boolean responded = false;
+
+    ProtocolContext.set("grpc");
+    try {
+      final boolean hasTx = req.hasTransaction();
+      final String incomingTxId = hasTx ? req.getTransaction().getTransactionId() : "";
+      // Resolved outside the outer catch below so a StatusRuntimeException it throws (e.g.
+      // PERMISSION_DENIED/UNAUTHENTICATED from authorizeTransactionAccess) reaches the client as-is
+      // instead of being downgraded to Status.INTERNAL, mirroring createRecord/updateRecord/etc.
+      final TransactionContext txCtx;
+      try {
+        txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials());
+      } catch (final StatusRuntimeException e) {
+        resp.onError(e);
+        return;
+      }
+
+      if (isUnknownSuppliedTransaction(incomingTxId, txCtx)) {
+        resp.onError(unknownTransactionStatus(incomingTxId).asException());
+        return;
+      }
+
+      final InsertOptions opts = defaults(req.getOptions());
+
+      if (txCtx != null) {
+        // External transaction — run on the transaction's dedicated thread
+        try {
+          final InsertSummary summary = submitToActiveTransaction(txCtx, () -> {
+            try (InsertContext ctx = new InsertContext(txCtx.db, opts)) {
+              final Counts totals = insertRows(ctx, req.getRowsList().iterator());
+              ctx.flushCommit(true); // no-op in external tx mode
+              return ctx.summary(totals, started);
+            }
+          }).get();
+          resp.onNext(summary);
+          responded = true;
+          resp.onCompleted();
+        } catch (final Exception e) {
+          // GrpcErrorMapper unwraps a Future.get() ExecutionException the same way this used to by hand, both
+          // classifies the failure (issue #7123) and passes an already-mapped StatusRuntimeException through
+          // unchanged (e.g. FAILED_PRECONDITION from requireTransactionStillActive, or the bare
+          // StatusRuntimeException submitToActiveTransaction throws synchronously when the executor was
+          // already shut down - RejectedExecutionException case, issue #6709) instead of masking it as INTERNAL.
+          if (!responded)
+            resp.onError(mapError(e, "bulkInsert"));
+        }
+      } else {
+        try (InsertContext ctx = new InsertContext(opts)) {
+          Counts totals = insertRows(ctx, req.getRowsList().iterator());
+          ctx.flushCommit(true);
+          resp.onNext(ctx.summary(totals, started));
+          responded = true;
+          resp.onCompleted();
+        }
+      }
+    } catch (Exception e) {
+      if (!responded)
+        resp.onError(mapError(e, "bulkInsert"));
+    } finally {
+      ProtocolContext.clear();
+    }
+  }
+
+  // --- 2) Client-streaming; single summary at end ---
+  @Override
+  public StreamObserver<InsertChunk> insertStream(StreamObserver<InsertSummary> resp) {
+    final ServerCallStreamObserver<InsertSummary> call = (ServerCallStreamObserver<InsertSummary>) resp;
+
+    call.disableAutoInboundFlowControl();
+
+    // gRPC StreamObserver is not thread-safe. Route every write/terminal call through a single
+    // serialization point so a cancellation racing a terminal call cannot interleave terminal calls.
+    final SynchronizedStreamObserver<InsertSummary> out = new SynchronizedStreamObserver<>(resp);
+
+    final long startedAt = System.currentTimeMillis();
+
+    final AtomicBoolean cancelled = new AtomicBoolean(false);
+    final AtomicReference<InsertContext> ctxRef = new AtomicReference<>();
+
+    // Issue #6607: the external TransactionContext resolved on the first chunk, cached so every later
+    // chunk can dispatch its insertRows() call onto the transaction's dedicated executor thread. Null
+    // when there is no external transaction (ctx.externalTransaction == false).
+    final AtomicReference<TransactionContext> extTxCtxRef = new AtomicReference<>();
+
+    // Issue #4806: set when a chunk fails at the transaction level (e.g. a mid-stream commit that
+    // rolled the transaction back). Once set, no further rows are inserted: the stream just drains
+    // the remaining inbound chunks and delivers the summary in onCompleted.
+    final AtomicBoolean streamFailed = new AtomicBoolean(false);
+
+    final Counts totals = new Counts();
+
+    // cache the first-chunk effective options to validate consistency
+    final AtomicReference<InsertOptions> firstOptsRef = new AtomicReference<>();
+
+    // Issue #9875: listed by "list queries" from the first chunk to the end of the stream, and stopped by "terminate query"
+    final StreamingLoadEntry entry = new StreamingLoadEntry(runningQueries(), "InsertStream");
+    // Ends a terminated load, on a thread of the call's own: what the mode can still retract is retracted, the client is
+    // told, and the entry goes. Once: whatever runs it next finds no context left
+    final Runnable endTerminated = () -> {
+      final InsertContext ctx = ctxRef.getAndSet(null);
+      if (ctx != null)
+        retractTerminatedInsert(ctx, extTxCtxRef.get(), entry);
+      out.onError(mapError(entry.terminated(terminatedInsertOutcome(firstOptsRef.get(), extTxCtxRef.get() != null)), "insertStream"));
+      entry.close();
+    };
+
+    call.setOnCancelHandler(() -> {
+      cancelled.set(true);
+      out.markTerminated();
+    });
+    // A load terminated between two chunks was closed by the termination listener: this is where it is cleaned up. The
+    // close callback is serialized with onNext/onCompleted like every listener callback of the call, and the rollback
+    // re-binds the stream's parked transaction on whichever thread runs it (InsertContext.close())
+    setOnCloseHandler(call, () -> {
+      if (entry.isTerminated())
+        endTerminated.run();
+      entry.close();
+    });
+
+    // Pull the very first inbound message
+    call.request(1);
+
+    return new StreamObserver<>() {
+
+      @Override
+      public void onNext(InsertChunk c) {
+
+        if (cancelled.get()) {
+          return;
+        }
+
+        // A chunk that arrived after the load was terminated: nothing more is written
+        if (entry.isTerminated()) {
+          endTerminated.run();
+          return;
+        }
+
+        // Issue #4806: a previous chunk failed at the transaction level and rolled the transaction
+        // back. Do not insert further rows into the broken transaction; just keep draining the
+        // remaining inbound chunks so the stream still reaches onCompleted and delivers the summary.
+        if (streamFailed.get()) {
+          if (!cancelled.get())
+            call.request(1);
+          return;
+        }
+
+        // Bound for the chunk: the rows' checks and the commits it attempts - on this thread or on the client
+        // transaction's - obey a termination, and the termination listener leaves a running chunk alone
+        final StreamingLoadEntry.Bound bound = entry.enter();
+        try {
+          // Terminated between the check above and the lock: the finally below ends the load
+          if (entry.isTerminated())
+            return;
+
+          InsertContext ctx = ctxRef.get();
+
+          if (ctx == null) {
+
+            // -------- First chunk: derive effective options and build context --------
+
+            // Options may be provided on the first chunk; otherwise use server defaults
+            InsertOptions sent = c.hasOptions() ? c.getOptions() : InsertOptions.getDefaultInstance();
+
+            InsertOptions effective = defaults(sent); // your existing default-merging helper
+
+            // Issue #6597: InsertChunk.database is documented as REQUIRED on the first chunk,
+            // mirroring graphBatchLoad's chunk.getDatabase(). Honour it here, keeping
+            // InsertOptions.database as a fallback for callers that set it there instead.
+            if (!c.getDatabase().isEmpty())
+              effective = effective.toBuilder().setDatabase(c.getDatabase()).build();
+
+            // Issue #6607: honour TransactionContext on the first chunk
+            final boolean hasTx = c.hasTransaction();
+            final String incomingTxId = hasTx ? c.getTransaction().getTransactionId() : "";
+            // Issue #6795: resolved outside the per-chunk catch below, mirroring bulkInsert/insertBidirectional,
+            // so a StatusRuntimeException (e.g. PERMISSION_DENIED from authorizeTransactionAccess) reaches the
+            // client as-is instead of being folded by that catch into a transaction-level error entry inside an
+            // otherwise "successful" InsertSummary.
+            final TransactionContext txCtx;
+            try {
+              txCtx = resolveAuthorizedTransaction(incomingTxId, c.getCredentials());
+            } catch (final StatusRuntimeException sre) {
+              cancelled.set(true);
+              out.onError(sre);
+              return;
+            }
+
+            if (isUnknownSuppliedTransaction(incomingTxId, txCtx)) {
+              streamFailed.set(true);
+              totals.received += c.getRowsCount();
+              totals.err(-1, "UNKNOWN_TRANSACTION", "Unknown or expired transaction id: " + incomingTxId, "");
+              if (!cancelled.get())
+                call.request(1);
+              return;
+            }
+
+            // Create and cache context
+            if (txCtx != null) {
+              // External transaction — build InsertContext with the transaction's database.
+              // The InsertContext skips begin/commit/rollback; the external TransactionContext
+              // manages the lifecycle on its dedicated executor thread.
+              ctx = new InsertContext(txCtx.db, effective);
+            } else {
+              ctx = new InsertContext(effective); // begins tx if PER_STREAM / PER_BATCH per your logic
+            }
+
+            extTxCtxRef.set(txCtx);
+            ctxRef.set(ctx);
+
+            firstOptsRef.set(effective);
+
+            // Once the database has authenticated the caller: the entry names who runs the load, and where
+            final InsertOptions listed = effective;
+            entry.open(ctx.db.getName(), resolvedUsername(c.hasCredentials() ? c.getCredentials() : effective.getCredentials()),
+                txCtx != null ? txCtx.txId : null, () -> insertLoadText("InsertStream", listed, null),
+                () -> entry.runIfIdle(() -> {
+                  // Between two chunks: the call is closed now, and the close handler retracts on the call's thread, as
+                  // soon as the transport reports the call closed - it does not wait for the client. Until then the
+                  // stream's transaction stays open, holding what it wrote; a commit the client sends meanwhile on its
+                  // own transaction is refused from here on
+                  final TransactionContext ext = extTxCtxRef.get();
+                  if (ext != null)
+                    ext.terminated = true;
+                  out.onError(mapError(entry.terminated(terminatedInsertOutcome(listed, ext != null)), "insertStream"));
+                }));
+
+            LogManager.instance().log(this, Level.FINE, "insertStream: initialized context with options:\n%s",
+                effective);
+          } else {
+
+            // Issue #4644: a later chunk may be dispatched on a different pool thread than the one
+            // that began the transaction; re-bind the transaction to this thread before inserting.
+            ctx.bindToCurrentThread();
+
+            // Issue #6755: resolveAuthorizedTransaction() (via lookupActiveTransaction()) touches the
+            // external transaction only on the first chunk. A stream whose active duration between
+            // chunks exceeds txMaxIdleMs was reaped mid-stream even though the client was still
+            // sending. Touch it on every subsequent chunk too, matching every other transaction-scoped
+            // RPC (each of which calls resolveAuthorizedTransaction/touch() per call).
+            final TransactionContext extTxCtx = extTxCtxRef.get();
+            if (extTxCtx != null)
+              extTxCtx.touch();
+
+            // -------- Subsequent chunks: optionally validate option consistency --------
+            if (c.hasOptions()) {
+              InsertOptions prev = firstOptsRef.get();
+              InsertOptions cur = defaults(c.getOptions());
+              // Minimal consistency check (customize as you wish)
+              if (!sameInsertContract(prev, cur)) {
+                // contract changed mid-stream -> fail fast
+                throw new IllegalArgumentException("insertStream: options changed after first chunk");
+              }
+            }
+          }
+
+          // -------- Insert rows for this chunk --------
+          final InsertContext runCtx = ctxRef.get();
+          final Counts cts;
+          if (runCtx.externalTransaction) {
+            // Issue #6607: dispatch onto the external transaction's dedicated executor thread, the
+            // same way every other transaction-scoped RPC (bulkInsert, createRecord, executeCommand,
+            // ...) does. ArcadeDB transactions are bound to the calling thread via the DatabaseContext
+            // ThreadLocal, so inserting on whichever pool thread onNext happens to run on left the
+            // external transaction not actually active there.
+            try {
+              cts = submitToActiveTransaction(extTxCtxRef.get(), () -> insertRows(runCtx, c.getRowsList().iterator()))
+                  .get();
+            } catch (final ExecutionException ee) {
+              final Throwable cause = ee.getCause();
+              throw cause instanceof Exception ex ? ex : ee;
+            }
+          } else
+            cts = insertRows(runCtx, c.getRowsList().iterator());
+          totals.add(cts);
+        } catch (Exception e) {
+          // Terminated (issue #9875): not a failure of the chunk to report in the summary, but the end of the load,
+          // which the finally below carries out
+          if (entry.isTerminated())
+            return;
+          // Issue #4806: per-row errors are handled row-by-row inside insertRows, so an exception
+          // reaching here is a transaction-level failure (typically a mid-stream PER_BATCH/PER_ROW
+          // commit that has already rolled the transaction back, or a structural error such as an
+          // "options changed mid-stream" rejection in any mode). Record it once at the transaction
+          // level (rowIndex -1) instead of mis-attributing it to a single row, and mark the stream
+          // failed so subsequent chunks are not inserted into the broken transaction. onCompleted
+          // delivers the summary. This is deliberately all-or-nothing for the failed chunk and
+          // (for PER_STREAM / PER_REQUEST) for the whole stream: a structural failure is not a
+          // recoverable per-row error, so the deferred commit is skipped rather than persisting a
+          // partial stream the client did not intend.
+          streamFailed.set(true);
+          // insertRows discards its partial Counts when it throws, so the failing chunk's rows never
+          // reach totals via totals.add(cts). Count them as received (the client did send them) so the
+          // summary cannot report failed > received.
+          //
+          // Known limitation (out of scope for #4806): when server_batch_size is smaller than a single
+          // chunk, insertRows may have already committed earlier mini-batches of this chunk before a
+          // later mini-batch's commit failed. Those rows are durable but their inserted/updated counts
+          // were in the discarded Counts, so the summary under-reports inserted for this chunk. The
+          // tests use single-row chunks; a precise per-chunk reconciliation is a separate follow-up.
+          totals.received += c.getRowsCount();
+          totals.err(insertError(-1, commitErrorCode(e), e));
+          // A structural failure (e.g. "options changed mid-stream") leaves the transaction still
+          // active and bound to this pooled gRPC thread. Roll it back here (on the failing thread,
+          // where it is bound) so its locks are released immediately and it is not leaked into a later
+          // request that reuses the thread.
+          final InsertContext failedCtx = ctxRef.get();
+          final boolean rolledBack = failedCtx != null && failedCtx.abortTransaction();
+          // If that rollback actually discarded uncommitted rows - PER_STREAM/PER_REQUEST never commit
+          // before onCompleted, and PER_BATCH with a batch larger than the chunk leaves rows buffered -
+          // then rows already folded into totals.inserted/updated are no longer in the database, so
+          // reclassify them as failed (symmetric to recordCommitException; the -1 error is already
+          // recorded above). When nothing was rolled back (rolledBack == false) the earlier batches had
+          // already committed and persisted, so their counts stand.
+          if (rolledBack) {
+            totals.failed += totals.inserted + totals.updated;
+            totals.inserted = 0;
+            totals.updated = 0;
+          }
+        } finally {
+          bound.close();
+          if (entry.isTerminated())
+            // Seen by the chunk, or requested while it ran: the load ends here, on the thread its transaction is bound to
+            endTerminated.run();
+          else {
+            // Issue #5041 (TX-4): detach the transaction from this (shared) pool thread before
+            // returning, so it is not left parked in the thread-local DatabaseContext between
+            // callbacks where an unrelated request reusing the thread would roll it back. onNext /
+            // onCompleted re-bind it via bindToCurrentThread().
+            final InsertContext parkedCtx = ctxRef.get();
+            if (parkedCtx != null)
+              parkedCtx.unbindFromCurrentThread();
+            if (!cancelled.get())
+              call.request(1);
+          }
+        }
+      }
+
+      @Override
+      public void onError(Throwable t) {
+        out.markTerminated();
+        if (entry.isTerminated())
+          endTerminated.run();
+        else {
+          InsertContext ctx = ctxRef.get();
+          if (ctx != null)
+            ctx.closeQuietly();
+        }
+        entry.close();
+      }
+
+      @Override
+      public void onCompleted() {
+
+        final StreamingLoadEntry.Bound bound = entry.enter();
+        try {
+          // Terminated: nothing is committed, the finally below ends the load
+          if (entry.isTerminated())
+            return;
+
+          InsertContext ctx = ctxRef.get();
+
+          if (ctx == null) {
+            // Client closed without sending a first chunk, or the first chunk failed before a context
+            // could be built (Issue #4806). Deliver whatever was recorded: zeros when truly empty, or
+            // the recorded error when first-chunk setup failed. Route through the thread-safe observer
+            // (Issue #4801).
+            out.onNext(InsertSummary.newBuilder()
+                .setReceived(totals.received).setInserted(totals.inserted).setUpdated(totals.updated)
+                .setIgnored(totals.ignored).setFailed(totals.failed).addAllErrors(totals.errors)
+                .setExecutionTimeMs(System.currentTimeMillis() - startedAt).build());
+
+            out.onCompleted();
+            return;
+          }
+
+          // Issue #4198: PER_STREAM / PER_REQUEST defer the commit to here. A commit-time constraint
+          // violation (e.g. DuplicatedKeyException) used to bubble up to the outer catch and become
+          // Status.INTERNAL, leaving the client without an InsertSummary. Instead, surface those as
+          // structured errors in totals.errors and still deliver the summary.
+          //
+          // Issue #4806: when a chunk already failed at the transaction level mid-stream the
+          // transaction was rolled back, so there is nothing left to commit - attempting the deferred
+          // commit would just re-raise "Transaction not begun". Skip it and deliver the summary as-is.
+          if (!streamFailed.get()) {
+            try {
+              // Issue #4644: onCompleted may run on a different pool thread than the onNext that began
+              // the transaction; re-bind it to this thread so the deferred commit finds it.
+              ctx.bindToCurrentThread();
+              ctx.flushCommit(true); // commit if not validate-only
+            } catch (Exception commitEx) {
+              // A commit refused because the load was terminated is the end of the load, not a commit failure to report
+              if (entry.isTerminated())
+                return;
+              recordCommitException(totals, commitEx);
+            }
+          }
+          // Issue #4806: when streamFailed is set the onNext catch already aborted the transaction on
+          // the thread it was bound to and cleared the handle, so there is nothing to clean up here.
+          // Deliberately do NOT call abortTransaction()/rollback() on this (possibly different, pooled)
+          // thread: it could roll back an unrelated transaction that another request left bound to it.
+
+          if (!cancelled.get()) {
+            out.onNext(ctx.summary(totals, startedAt));
+            out.onCompleted();
+          }
+        } catch (Exception e) {
+          if (!entry.isTerminated())
+            out.onError(mapError(e, "insertStream"));
+        } finally {
+          bound.close();
+          // A commit that succeeded before the termination was seen stands, and the client has its summary already
+          if (entry.isTerminated())
+            endTerminated.run();
+          InsertContext ctx = ctxRef.get();
+          if (ctx != null)
+            ctx.closeQuietly();
+          // LAST: THE ENTRY LEAVING THE LIST IS THE PROOF THE WORK IS OVER
+          entry.close();
+        }
+      }
+    };
+  }
+
+  /**
+   * Runs {@code handler} once the server closed the call and the client saw it (issue #9875). gRPC's own observer always
+   * supports it; an observer that does not - a test double built on the abstract class - leaves the stream to its other
+   * ends, onCompleted and onError, which close the running-query entry as well.
+   */
+  private static void setOnCloseHandler(final ServerCallStreamObserver<?> call, final Runnable handler) {
+    try {
+      call.setOnCloseHandler(handler);
+    } catch (final UnsupportedOperationException e) {
+      LogManager.instance().log(ArcadeDbGrpcService.class, Level.FINE, "Call observer %s takes no close handler", call.getClass());
+    }
+  }
+
+  /** The server's running statements, or {@code null} when this service runs without a server (embedded tests). */
+  private RunningQueryRegistry runningQueries() {
+    return arcadeServer != null ? arcadeServer.getRunningQueries() : null;
+  }
+
+  /** What the listing shows for a streamed insert (issue #9875): the RPC, the target type and the transaction mode. */
+  private static String insertLoadText(final String rpc, final InsertOptions options, final String sessionId) {
+    return rpc + (sessionId != null ? " session " + sessionId : "") + " into " + options.getTargetClass() + " ("
+        + (options.getValidateOnly() ? "validate only" : options.getTransactionMode().name().toLowerCase(Locale.ENGLISH)) + ")";
+  }
+
+  /**
+   * What the client of a terminated streamed insert is told became of what it sent (issue #9875), mode by mode - see
+   * {@link #retractTerminatedInsert}.
+   */
+  private static String terminatedInsertOutcome(final InsertOptions options, final boolean externalTransaction) {
+    if (externalTransaction)
+      return "the client transaction it wrote into was rolled back and ended";
+    if (options == null || options.getValidateOnly())
+      return "nothing was written";
+    return switch (options.getTransactionMode()) {
+      case PER_ROW -> "the rows committed before the termination stand, the rest were not applied";
+      case PER_BATCH -> "the batches committed before the termination stand, the open batch was rolled back";
+      default -> "its transaction was rolled back, nothing it sent was committed";
+    };
+  }
+
+  /**
+   * Retracts what a terminated streamed insert can still retract (issue #9875), on a thread of the stream's own: the
+   * transaction it holds is rolled back - the whole load under {@code PER_STREAM} and {@code PER_REQUEST}, the open batch
+   * under {@code PER_BATCH}, nothing under {@code PER_ROW}, whose rows commit one by one - and a client transaction it
+   * wrote into is ended, as a terminated statement's is (issue #9689), so a later commit cannot publish half a load.
+   */
+  private void retractTerminatedInsert(final InsertContext ctx, final TransactionContext extTxCtx,
+      final StreamingLoadEntry entry) {
+    if (ctx.externalTransaction) {
+      endTransactionOfTerminatedLoad(extTxCtx, entry.get());
+      return;
+    }
+    final TransactionMode mode = ctx.opts.getTransactionMode();
+    final boolean wholeLoadRolledBack = ctx.tx != null && !ctx.opts.getValidateOnly()//
+        && (mode == TransactionMode.PER_STREAM || mode == TransactionMode.PER_REQUEST);
+    ctx.closeQuietly();
+    if (wholeLoadRolledBack)
+      entry.setRolledBack();
+  }
+
+  /**
+   * Ends the client transaction a terminated load wrote into, on the transaction's own thread, unless a statement of the
+   * load already ended it there ({@link #submitToActiveTransaction}) or the client did.
+   */
+  private void endTransactionOfTerminatedLoad(final TransactionContext txCtx, final RunningQuery runningQuery) {
+    if (txCtx == null || runningQuery == null || activeTransactions.get(txCtx.txId) != txCtx)
+      return;
+    try {
+      txCtx.executor.submit(() -> endTerminatedTransaction(txCtx, runningQuery)).get();
+    } catch (final RejectedExecutionException | ExecutionException e) {
+      LogManager.instance().log(this, Level.WARNING, "Cannot end the transaction of a terminated load txId=%s", e, txCtx.txId);
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  /**
+   * Issue #4198: maps a commit-time exception (DuplicatedKeyException, ValidationException, etc.) into
+   * the running {@link Counts} so the client receives a structured {@link InsertSummary} instead of a
+   * stream-level {@code Status.INTERNAL}. The engine auto-rolls back on commit failure, so any rows
+   * that were optimistically counted as inserted/updated did not persist - reclassify them as failed.
+   */
+  private void recordCommitException(final Counts totals, final Exception e) {
+    final long rolledBack = totals.inserted + totals.updated;
+    totals.inserted = 0;
+    totals.updated = 0;
+    totals.failed += rolledBack;
+    if (rolledBack == 0)
+      totals.failed++;
+
+    totals.errors.add(insertError(-1, commitErrorCode(e), e));
+  }
+
+  /**
+   * Classifies a transaction-level exception into the structured {@link InsertError} code:
+   * {@code CONFLICT} for a {@link DuplicatedKeyException}, {@code CONTRACT_VIOLATION} for a stream
+   * contract rejection ({@link IllegalArgumentException}, e.g. "options changed mid-stream", which is
+   * not a commit failure at all), {@code NOT_LEADER} for a refusal by a follower that names the leader (issue #9930;
+   * {@link #insertError} puts the address beside it), and {@code COMMIT_FAILED} otherwise. Shared by the mid-stream onNext
+   * failure path (Issue #4806) and the deferred whole-stream commit path (Issue #4198) so the two stay
+   * in sync.
+   * <p>
+   * The duplicated key is found along the cause chain, like the leader refusal, because a commit failure reaches here
+   * as the engine wrapped it (issue #10158). The contract rejection is not: it is the stream's OWN refusal, raised as
+   * itself, and an {@link IllegalArgumentException} buried under a commit failure is that commit failing.
+   */
+  // @VisibleForTesting
+  static String commitErrorCode(final Exception e) {
+    if (CauseChain.contains(e, DuplicatedKeyException.class))
+      return "CONFLICT";
+    if (ServerIsNotTheLeaderException.redirectIn(e) != null)
+      return "NOT_LEADER";
+    if (e instanceof IllegalArgumentException)
+      return "CONTRACT_VIOLATION";
+    return "COMMIT_FAILED";
+  }
+
+  /**
+   * Builds the {@link InsertError} for a failure that is not a duplicated key: {@code code} unless {@code e} is a
+   * refusal by a node that is not the leader and names the one that is, which is {@code NOT_LEADER} with the leader in
+   * {@code leader_address} - a client is to send the load there rather than report a broken server (issue #9930, the
+   * gRPC counterpart of #9868). A field of its own rather than a sentence in the message: the message is concealed in
+   * production mode, and {@code getMessage()} never carried the address anyway. The address is the one the gRPC
+   * trailers already hand out for the same refusal, so it reveals nothing those do not.
+   * <p>
+   * {@code code} is used only when {@code e} names no leader: a refusal that does always answers {@code NOT_LEADER},
+   * whatever the caller passed ({@link #commitErrorCode} already returns it for the commit paths, the row and bidi chunk
+   * paths pass {@code DB_ERROR}). {@code redirectIn} returns only a refusal whose address is neither null nor blank.
+   */
+  private InsertError insertError(final long rowIndex, final String code, final Throwable e) {
+    final InsertError.Builder error = InsertError.newBuilder().setRowIndex(rowIndex).setMessage(insertErrorMessage(e)).setField("");
+    final ServerIsNotTheLeaderException refusal = ServerIsNotTheLeaderException.redirectIn(e);
+    if (refusal == null)
+      return error.setCode(code).build();
+    return error.setCode("NOT_LEADER").setLeaderAddress(refusal.getLeaderAddress()).build();
+  }
+
+  /**
+   * The free-form text of an {@code InsertError} - the per-row and per-chunk failure channel that
+   * {@code insertStream} and {@code insertBidirectional} report through - concealed and logged in production mode.
+   * <p>
+   * This channel is a protobuf MESSAGE FIELD rather than a gRPC {@code Status}, so none of the concealment applied
+   * to the status paths reached it: a {@link DuplicatedKeyException} here still carried the index name and the
+   * offending key VALUE, and a {@code DB_ERROR} wrapping an {@code IOException} still carried a file path, on the
+   * two RPCs that use it (PR #7755 review). It is the same defect class #7472 is about, on the one channel the
+   * audit did not cover.
+   * <p>
+   * The {@code code} beside it - {@code CONFLICT}, {@code DB_ERROR} - is NOT concealed, and that is the same split
+   * as everywhere else: a bounded, structured value a client branches on survives, the free text does not.
+   */
+  private String insertErrorMessage(final Throwable e) {
+    if (!concealErrors())
+      return e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+
+    GrpcErrorMapper.logConcealed(this, "insert", e);
+    return GrpcErrorMapper.CONCEALED_DESCRIPTION;
+  }
+
+  // --- 3) Client-streaming graph batch load ---
+
+  /**
+   * How a bulk-streaming RPC in this service reports a stream that failed with work already committed
+   * (issue #6083 item 5). Two RPCs here answered the same question differently with no stated rule, so a third
+   * had two precedents and no way to choose; this is that rule.
+   * <p>
+   * <b>A failed stream terminates with {@code onError}. Counters of what is already durable ride the trailers,
+   * not a terminal message.</b> That is what {@link #graphBatchLoad} does, via
+   * {@code GraphBatchProtocol.RESULT_TRAILER}. A failure IS a failure at the transport level: the caller keeps
+   * its status code and whatever generic error handling it already has, and a stream that committed half a load
+   * does not complete "successfully". Carrying the counters in the trailers is what keeps that from costing the
+   * caller the information it needs to reconcile.
+   * <p>
+   * {@link #insertStream} predates the rule and does the opposite - it reports through a terminal
+   * {@code InsertSummary} on the normal {@code onNext}/{@code onCompleted} path. It is left as it is because its
+   * summary is a per-chunk outcome report that a caller consumes on the success path too, so the failure case is
+   * not a separate channel there; changing it would break every existing caller for no gain. It is the exception,
+   * not a second precedent.
+   * <p>
+   * A NEW bulk-streaming RPC follows {@code graphBatchLoad}.
+   */
+  @Override
+  public StreamObserver<GraphBatchChunk> graphBatchLoad(final StreamObserver<GraphBatchResult> resp) {
+    final ServerCallStreamObserver<GraphBatchResult> call = (ServerCallStreamObserver<GraphBatchResult>) resp;
+    call.disableAutoInboundFlowControl();
+
+    // gRPC StreamObserver is not thread-safe. Route every write/terminal call through a single
+    // serialization point so a cancellation racing a terminal call cannot interleave terminal calls.
+    final SynchronizedStreamObserver<GraphBatchResult> out = new SynchronizedStreamObserver<>(resp);
+
+    final long startedAt = System.currentTimeMillis();
+    // Resolved once, up front: the error paths below run on the stream's own threads and must answer the same way
+    // for every chunk of one load (issue #7472).
+    final boolean conceal = concealErrors();
+    final AtomicBoolean cancelled = new AtomicBoolean(false);
+    // errorSent gates the onCompleted flush and the call.request(1) flow-control pull; the
+    // SynchronizedStreamObserver above independently guarantees terminal-call safety.
+    final boolean[] errorSent = { false };
+    final AtomicReference<GraphBatch> batchRef = new AtomicReference<>();
+    final AtomicReference<Database> dbRef = new AtomicReference<>();
+    final Map<String, RID> tempIdMap = new HashMap<>();
+
+    // Vertex accumulation state
+    final ArrayList<Object[]> vertexPropsBatch = new ArrayList<>();
+    final ArrayList<String> vertexTempIds = new ArrayList<>();
+    final String[] currentType = { null };
+    final long[] counts = new long[2]; // [0]=vertices, [1]=edges
+    final boolean[] inEdgePhase = { false };
+    // Resolved from the first chunk's options, then fixed for the whole stream.
+    final int[] vertexBatchSize = { GRAPH_BATCH_VERTEX_BUFFER };
+    final Boolean[] returnIdMapping = { null };
+
+    // Issue #9875: listed by "list queries" from the first chunk to the end of the stream, and stopped by "terminate query"
+    final StreamingLoadEntry entry = new StreamingLoadEntry(runningQueries(), "GraphBatchLoad");
+    // Ends a terminated load: the batch is dropped like after any other failure - what it flushed stays committed, and
+    // the trailers say how much - and the entry goes. Idempotent: whatever runs it next finds no batch left, and the
+    // synchronized observer drops a second terminal call. Never under a
+    // running chunk (the termination listener runs it only between two), so it reads the stream's state safely
+    final Runnable endTerminated = () -> {
+      errorSent[0] = true;
+      final GraphBatch abandoned = batchRef.getAndSet(null);
+      try {
+        if (abandoned != null)
+          abandoned.abandon();
+        out.onError(graphBatchLoadError(entry.terminated(
+                "what it flushed before the termination stays committed (see the result trailer), the rest was dropped"),
+            partialCommitTrailer(abandoned, counts, tempIdMap, startedAt), ha(), conceal));
+      } finally {
+        entry.close();
+      }
+    };
+
+    call.setOnCancelHandler(() -> {
+      cancelled.set(true);
+      out.markTerminated();
+    });
+    setOnCloseHandler(call, () -> {
+      if (entry.isTerminated())
+        endTerminated.run();
+      entry.close();
+    });
+    call.request(1);
+
+    return new StreamObserver<>() {
+
+      @Override
+      public void onNext(final GraphBatchChunk chunk) {
+        if (cancelled.get())
+          return;
+        // A chunk that arrived after the load was terminated: nothing more is written
+        if (entry.isTerminated()) {
+          endTerminated.run();
+          return;
+        }
+        // Bound for the chunk: the commits of the flushes it triggers obey a termination, and the termination listener
+        // leaves a running chunk alone
+        final StreamingLoadEntry.Bound bound = entry.enter();
+        try {
+          // Terminated between the check above and the lock: the finally below ends the load
+          if (entry.isTerminated())
+            return;
+          GraphBatch batch = batchRef.get();
+          if (batch == null) {
+            // First chunk: initialize
+            if (chunk.getDatabase().isEmpty())
+              throw new IllegalArgumentException("First chunk must contain the database name");
+
+            // Authenticate first, exactly as every other RPC on this service does. The leadership check below
+            // answers with the cluster's topology, which is not something to hand to a caller that has not
+            // shown it may talk to this database at all.
+            final Database db = getDatabase(chunk.getDatabase(), chunk.getCredentials());
+
+            // On a follower of a replicated database the load must not run here: the bulk path mutates shared
+            // state (schema dictionary, type metadata) that only the leader can serialize, and running it on a
+            // follower hits the race in Dictionary.getIdByName as the local state-machine apply runs
+            // concurrently with this thread (issue #4122). The HTTP endpoint relays the payload to the leader;
+            // this stream does not, because relaying a bulk load through a follower would double the traffic of
+            // the transport chosen to avoid exactly that. It is refused before a single record is written, and
+            // names an address the caller can dial, so redirecting costs it neither a partial load to reconcile
+            // nor knowledge of the deployment's port-mapping convention.
+            final HAServerPlugin ha = ha();
+            if (ha != null && !ha.isLeader()) {
+              errorSent[0] = true;
+              out.onError(notTheLeader("graphBatchLoad", "a graph batch load must run on the leader"));
+              return;
+            }
+
+            dbRef.set(db);
+            final GraphBatchOptions options = chunk.hasOptions() ? chunk.getOptions() : null;
+            if (options != null) {
+              if (options.getVertexBatchSize() > 0) {
+                final int requested = options.getVertexBatchSize();
+                vertexBatchSize[0] = Math.min(requested, GRAPH_BATCH_MAX_VERTEX_BUFFER);
+                if (vertexBatchSize[0] != requested)
+                  LogManager.instance().log(this, Level.WARNING,
+                      "graphBatchLoad: requested vertexBatchSize %d exceeds the server-side cap, clamping to %d",
+                      null, requested, vertexBatchSize[0]);
+              }
+              if (options.hasReturnIdMapping())
+                returnIdMapping[0] = options.getReturnIdMapping();
+            }
+            // Sized once the buffer is known, rather than at the default, so a load that asked for a different
+            // one does not spend the start of the stream growing two lists it keeps for the whole load.
+            vertexPropsBatch.ensureCapacity(vertexBatchSize[0]);
+            vertexTempIds.ensureCapacity(vertexBatchSize[0]);
+            final GraphBatch.Builder builder = db.batch();
+            configureGraphBatchOptions(builder, options);
+            try {
+              batch = builder.build();
+            } catch (final DatabaseOperationException e) {
+              // Another batch already owns the database: that is the caller's problem to retry, not an
+              // internal fault. Scoped to build() so genuine engine failures keep reporting as INTERNAL.
+              errorSent[0] = true;
+              out.onError(Status.FAILED_PRECONDITION.withDescription(
+                  concealable("graphBatchLoad", e)).asException());
+              return;
+            }
+            batchRef.set(batch);
+
+            // Once the database has authenticated the caller: the entry names who runs the load, and where
+            entry.open(db.getName(), resolvedUsername(chunk.getCredentials()), null, () -> "GraphBatchLoad",
+                () -> entry.runIfIdle(endTerminated));
+          }
+
+          // Process records in this chunk
+          for (final GraphBatchRecord rec : chunk.getRecordsList()) {
+            // Before each record: a terminated load stops here
+            entry.checkNotTerminated();
+            if (rec.getKind() == GraphBatchRecord.Kind.EDGE) {
+              // Flush remaining vertices on transition to edge phase
+              if (!inEdgePhase[0]) {
+                if (!vertexPropsBatch.isEmpty())
+                  counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, tempIdMap);
+                inEdgePhase[0] = true;
+              }
+              processEdge(batch, rec, dbRef.get(), tempIdMap);
+              counts[1]++;
+            } else {
+              if (inEdgePhase[0])
+                throw new IllegalArgumentException("Vertex record received after edges. All vertices must appear before edges");
+
+              // Type change -> flush
+              final String prevType = currentType[0];
+              if (prevType != null && !prevType.equals(rec.getTypeName()))
+                counts[0] += flushVertexBatch(batch, prevType, vertexPropsBatch, vertexTempIds, tempIdMap);
+              currentType[0] = rec.getTypeName();
+
+              final Object[] props = rec.getPropertiesMap().isEmpty() ? new Object[0] : toPropertyArray(rec.getPropertiesMap());
+              vertexPropsBatch.add(props);
+              vertexTempIds.add(rec.getTempId().isEmpty() ? null : rec.getTempId());
+
+              if (vertexPropsBatch.size() >= vertexBatchSize[0])
+                counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, tempIdMap);
+            }
+          }
+        } catch (final Exception e) {
+          errorSent[0] = true;
+          // Null batchRef so onCompleted skips processing; skip closeQuietly to avoid blocking the
+          // gRPC thread via async.waitCompletion() (buffered edges have no open transaction). The batch
+          // still has to hand its slot back, or one failed load would stop the database batching for good.
+          final GraphBatch abandoned = batchRef.getAndSet(null);
+          if (abandoned != null)
+            abandoned.abandon();
+          // What the batch already flushed is committed and stays committed: report it on the trailers so the
+          // caller can reconcile instead of re-sending a load that is partly in the database already. The
+          // abandoned batch is still the one holding the flushed-edge count, and abandon() drops what was
+          // buffered without touching what it had already committed.
+          final Metadata trailers = partialCommitTrailer(abandoned, counts, tempIdMap, startedAt);
+          out.onError(graphBatchLoadError(e, trailers, ha(), conceal));
+          return;
+        } finally {
+          bound.close();
+          // Requested while the chunk ran: the load ends here. endTerminated sets errorSent, so no chunk is asked for below
+          if (entry.isTerminated())
+            endTerminated.run();
+          else if (errorSent[0])
+            entry.close();
+          if (!cancelled.get() && !errorSent[0])
+            call.request(1);
+        }
+      }
+
+      @Override
+      public void onError(final Throwable t) {
+        out.markTerminated();
+        if (entry.isTerminated())
+          endTerminated.run();
+        else
+          closeQuietly(batchRef.getAndSet(null));
+        entry.close();
+      }
+
+      @Override
+      public void onCompleted() {
+        if (errorSent[0]) {
+          entry.close();
+          return;
+        }
+        final StreamingLoadEntry.Bound bound = entry.enter();
+        try {
+          // Terminated: the batch is not closed, the finally below drops it
+          if (entry.isTerminated())
+            return;
+          final GraphBatch batch = batchRef.get();
+          if (batch == null) {
+            out.onNext(GraphBatchResult.newBuilder().build());
+            out.onCompleted();
+            return;
+          }
+
+          // Flush remaining vertices
+          if (!vertexPropsBatch.isEmpty())
+            counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, tempIdMap);
+
+          // Close batch -> flushes edges, connects incoming edges
+          batch.close();
+          // Closed: nothing is left for a termination to drop
+          batchRef.compareAndSet(batch, null);
+
+          final GraphBatchResult.Builder result = GraphBatchResult.newBuilder()
+              .setVerticesCreated(counts[0])
+              .setEdgesCreated(counts[1])
+              .setElapsedMs(System.currentTimeMillis() - startedAt)
+              .setIdMappingSize(tempIdMap.size());
+
+          // AUTO (unset) returns the mapping only while it stays consumable; explicit true demands it whatever
+          // its size; explicit false never sends it. The mapping is all-or-nothing: a truncated one would
+          // resolve some of the caller's references and silently drop the rest.
+          if (returnIdMapping[0] == null ?
+              tempIdMap.size() <= GRAPH_BATCH_MAX_ID_MAPPING :
+              returnIdMapping[0]) {
+            for (final Map.Entry<String, RID> entry : tempIdMap.entrySet())
+              result.putIdMapping(entry.getKey(), entry.getValue().toString());
+          } else if (returnIdMapping[0] == null)
+            result.setIdMappingOmitted(true);
+
+          if (!cancelled.get()) {
+            out.onNext(result.build());
+            out.onCompleted();
+          }
+        } catch (final Exception e) {
+          // close() is where the deferred incoming edges are connected, so a failure here can leave edges
+          // buffered that the counters must not claim: the batch is asked what it actually flushed.
+          final Metadata trailers = partialCommitTrailer(batchRef.get(), counts, tempIdMap, startedAt);
+          out.onError(graphBatchLoadError(e, trailers, ha(), conceal));
+          closeQuietly(batchRef.getAndSet(null));
+        } finally {
+          bound.close();
+          if (entry.isTerminated())
+            endTerminated.run();
+          // LAST: THE ENTRY LEAVING THE LIST IS THE PROOF THE WORK IS OVER
+          entry.close();
+        }
+      }
+    };
+  }
+
+  /**
+   * Builds the {@code onError} exception for a {@code graphBatchLoad} failure: the answer
+   * {@link GrpcErrorMapper#toStatusRuntimeException} builds for the same throwable on any other RPC, with
+   * {@code trailers} - this handler's partial-commit summary - carried alongside the mapper's own.
+   * <p>
+   * Routed through the mapper rather than classified here so a {@link ServerIsNotTheLeaderException} raised
+   * <b>during</b> the load - the replicated database declining a schema change on a follower, as opposed to the
+   * explicit leadership check the first chunk runs - answers {@code FAILED_PRECONDITION} with the leader's
+   * address on the {@link LeaderRedirectProtocol} trailers, exactly as that up-front refusal does. It used to be
+   * classified as a bare retryable conflict: {@code ABORTED} with the address dropped, which sent the client back
+   * to the same follower to be refused again (issue #7624). An already-mapped status - a {@code getDatabase()}
+   * auth refusal, say - is still passed through with its own description and trailers.
+   *
+   * @param ha      this server's HA plugin, or null outside a cluster
+   * @param conceal true when the server runs in production mode, so the description carries no engine text
+   */
+  private static StatusException graphBatchLoadError(final Throwable e, final Metadata trailers,
+      final HAServerPlugin ha, final boolean conceal) {
+    return GrpcErrorMapper.toStatusException(e, "graphBatchLoad", ha, trailers, conceal);
+  }
+
+  // ---------------------------------------------------------------------------------------------------------
+  // Time series API (issue #7305)
+  //
+  // The ingest and read semantics themselves live in TimeSeriesGateway, shared with the HTTP /ts/* handlers,
+  // so the per-type ACL, the measurement grouping and the drop sets are one implementation rather than two
+  // that happen to agree today. What is here is the gRPC shape: precision, streaming, batching, and the status
+  // codes a client can act on.
+  // ---------------------------------------------------------------------------------------------------------
+
+  /** Rows (or buckets) per streamed TimeSeriesQueryResult when the client states no batch size. */
+  private static final int TS_DEFAULT_BATCH_SIZE  = 1_000;
+  /**
+   * Ceiling on a client-stated batch size, so an unbounded batch size cannot ask for an unbounded message.
+   * <p>
+   * This is a row count, and a row count is only a HEURISTIC for message size - it used to be documented as if
+   * it kept a message under {@code maxInboundMessageSize}, which it cannot: a series with many tags or long
+   * string values crosses 4 MiB at a row count well inside this cap, and the failure lands on the client as a
+   * rejected frame rather than as a status it can act on (issue #7394). {@link #TS_MAX_BATCH_BYTES} is the
+   * bound that actually holds; this one keeps the per-message row count sane and bounds the accumulator.
+   */
+  private static final int TS_MAX_BATCH_SIZE      = 10_000;
+  /**
+   * Byte budget for one streamed {@code TimeSeriesQueryResult}, measured on the serialized rows or buckets it
+   * carries. A batch is emitted as soon as either this or the row count is reached.
+   * <p>
+   * Half of gRPC's 4 MiB default inbound limit, which is what a client that has not raised
+   * {@code maxInboundMessageSize} will accept. The margin covers the parts of the message not counted here -
+   * the type name, the column or aggregation names, and the protobuf framing - without needing to model them.
+   * <p>
+   * This bounds a BATCH, not a row: one row larger than the budget is still emitted on its own, because a row
+   * cannot be split. That is the residual the byte budget cannot remove.
+   */
+  private static final int TS_MAX_BATCH_BYTES     = 2 * 1024 * 1024;
+
+  /**
+   * Whether an accumulating batch should be emitted now: it has reached the client's (capped) row count, or it
+   * has reached the byte budget. Package-private so the two bounds can be exercised without streaming a
+   * multi-megabyte answer through a real server.
+   *
+   * @param rows      rows or buckets accumulated so far
+   * @param bytes     sum of their serialized sizes
+   * @param batchSize the effective row bound for this request
+   */
+  static boolean timeSeriesBatchIsFull(final int rows, final int bytes, final int batchSize) {
+    return rows >= batchSize || bytes >= TS_MAX_BATCH_BYTES;
+  }
+
+  @Override
+  public void timeSeriesWrite(final TimeSeriesWriteRequest req, final StreamObserver<TimeSeriesWriteSummary> resp) {
+    final long started = System.currentTimeMillis();
+
+    // Guards the catch below against calling onError once onNext has already handed a response to the
+    // observer - the same double-terminate guard every other handler here carries (issues #6192, #6756).
+    boolean responded = false;
+
+    ProtocolContext.set("grpc");
+    try {
+      final Database db = getDatabase(req.getDatabase(), req.getCredentials());
+      final List<Sample> samples = GrpcTimeSeriesSupport.toSamples(req.getPointsList(), req.getType(),
+          req.getPrecision());
+
+      final WriteReport report = TimeSeriesGateway.write((DatabaseInternal) db, samples);
+
+      resp.onNext(toWriteSummary(report, samples.size(), started));
+      responded = true;
+      resp.onCompleted();
+    } catch (final Exception e) {
+      if (!responded)
+        resp.onError(mapError(e, "TimeSeriesWrite"));
+    } finally {
+      ProtocolContext.clear();
+    }
+  }
+
+  @Override
+  public StreamObserver<TimeSeriesWriteChunk> timeSeriesWriteStream(final StreamObserver<TimeSeriesWriteSummary> resp) {
+    final ServerCallStreamObserver<TimeSeriesWriteSummary> call = (ServerCallStreamObserver<TimeSeriesWriteSummary>) resp;
+
+    // Pull one chunk at a time: a client that can produce faster than this server can append must be made to
+    // wait on the transport rather than have its chunks queue up in this process' heap.
+    call.disableAutoInboundFlowControl();
+
+    // StreamObserver is not thread-safe. Route every write and terminal call through one serialization point so
+    // a cancellation racing a terminal call cannot interleave terminal calls.
+    final SynchronizedStreamObserver<TimeSeriesWriteSummary> out = new SynchronizedStreamObserver<>(resp);
+
+    final long startedAt = System.currentTimeMillis();
+    final AtomicBoolean cancelled = new AtomicBoolean(false);
+    final AtomicBoolean failed = new AtomicBoolean(false);
+    final AtomicReference<Database> dbRef = new AtomicReference<>();
+
+    // Totals across the whole stream. Each chunk is appended as it arrives and its measurements commit their
+    // own shard transactions, so these are counts of what is already durable, not of what a final commit would
+    // make durable - there is no such commit.
+    final long[] totals = new long[3]; // received, written, dropped
+    final Set<String> unknownTypes = new LinkedHashSet<>();
+    final Set<String> nonTimeSeriesTypes = new LinkedHashSet<>();
+    final Set<String> unavailableTypes = new LinkedHashSet<>();
+    final Set<String> undeclaredKeys = new LinkedHashSet<>();
+    final Set<String> unreadableValues = new LinkedHashSet<>();
+
+    // Issue #9875: listed by "list queries" from the first chunk to the end of the stream, and stopped by "terminate query"
+    final StreamingLoadEntry entry = new StreamingLoadEntry(runningQueries(), "TimeSeriesWriteStream");
+    // Ends a terminated load. Nothing to retract: every append commits its own shard transactions as it is made
+    final Runnable endTerminated = () -> {
+      failed.set(true);
+      try {
+        out.onError(mapError(entry.terminated("the samples appended before the termination stay written"), "TimeSeriesWriteStream"));
+      } finally {
+        entry.close();
+      }
+    };
+
+    call.setOnCancelHandler(() -> {
+      cancelled.set(true);
+      out.markTerminated();
+    });
+    setOnCloseHandler(call, entry::close);
+
+    call.request(1);
+
+    return new StreamObserver<>() {
+
+      @Override
+      public void onNext(final TimeSeriesWriteChunk chunk) {
+        if (cancelled.get() || failed.get())
+          return;
+        // A chunk that arrived after the load was terminated: nothing more is appended
+        if (entry.isTerminated()) {
+          endTerminated.run();
+          return;
+        }
+
+        ProtocolContext.set("grpc");
+        // Bound for the chunk: the commits of its appends obey a termination, and the termination listener leaves a
+        // running chunk alone
+        final StreamingLoadEntry.Bound bound = entry.enter();
+        try {
+          // Terminated between the check above and the lock: the finally below ends the load
+          if (entry.isTerminated())
+            return;
+          Database db = dbRef.get();
+          if (db == null) {
+            if (chunk.getDatabase().isEmpty())
+              throw Status.INVALID_ARGUMENT
+                  .withDescription("The first TimeSeriesWriteChunk must name the database")
+                  .asRuntimeException();
+            // Resolved once and cached, mirroring graphBatchLoad: authenticating every chunk would put a
+            // security lookup on the per-chunk hot path for no gain, since the stream is one authenticated call.
+            db = getDatabase(chunk.getDatabase(), chunk.getCredentials());
+            dbRef.set(db);
+
+            // Once the database has authenticated the caller: the entry names who runs the load, and where
+            entry.open(db.getName(), resolvedUsername(chunk.getCredentials()), null, () -> "TimeSeriesWriteStream",
+                () -> entry.runIfIdle(endTerminated));
+          }
+
+          entry.checkNotTerminated();
+          final List<Sample> samples = GrpcTimeSeriesSupport.toSamples(chunk.getPointsList(), chunk.getType(),
+              chunk.getPrecision());
+          final WriteReport report = TimeSeriesGateway.write((DatabaseInternal) db, samples);
+
+          totals[0] += samples.size();
+          totals[1] += report.written();
+          totals[2] += report.dropped();
+          unknownTypes.addAll(report.unknownTypes());
+          nonTimeSeriesTypes.addAll(report.nonTimeSeriesTypes());
+          unavailableTypes.addAll(report.unavailableTypes());
+          // Capped across the stream as the gateway caps it per call, so a long stream cannot grow the summary
+          for (final String key : report.undeclaredKeys())
+            if (undeclaredKeys.size() < TimeSeriesGateway.MAX_REPORTED_UNDECLARED_KEYS)
+              undeclaredKeys.add(key);
+          for (final String value : report.unreadableValues())
+            if (unreadableValues.size() < TimeSeriesGateway.MAX_REPORTED_UNREADABLE_VALUES)
+              unreadableValues.add(value);
+
+          call.request(1);
+        } catch (final Exception e) {
+          // Stop appending and terminate now. Unlike insertStream there is nothing to roll back and nothing to
+          // drain for: every chunk before this one is already durable, so the client's useful next step is the
+          // error, and the counts it can read from a subsequent query.
+          // Terminated: the finally below tells the client, with what became of the samples already appended
+          if (entry.isTerminated())
+            return;
+          failed.set(true);
+          out.onError(mapError(e, "TimeSeriesWriteStream"));
+        } finally {
+          bound.close();
+          ProtocolContext.clear();
+          // Requested while the chunk ran, or the chunk failed: the load is over
+          if (entry.isTerminated())
+            endTerminated.run();
+          else if (failed.get())
+            entry.close();
+        }
+      }
+
+      @Override
+      public void onError(final Throwable t) {
+        cancelled.set(true);
+        LogManager.instance().log(this, Level.FINE, "TimeSeriesWriteStream client error: %s", t.getMessage());
+        out.markTerminated();
+        entry.close();
+      }
+
+      @Override
+      public void onCompleted() {
+        if (cancelled.get() || failed.get()) {
+          entry.close();
+          return;
+        }
+        if (entry.isTerminated()) {
+          endTerminated.run();
+          return;
+        }
+        // The summary is the end of the load: the entry goes after it
+        try {
+          sendTimeSeriesWriteSummary();
+        } finally {
+          entry.close();
+        }
+      }
+
+      private void sendTimeSeriesWriteSummary() {
+        out.onNext(TimeSeriesWriteSummary.newBuilder()
+            .setReceived(totals[0])
+            .setWritten(totals[1])
+            .setDropped(totals[2])
+            .addAllUnknownTypes(unknownTypes)
+            .addAllNonTimeSeriesTypes(nonTimeSeriesTypes)
+            .addAllUnavailableTypes(unavailableTypes)
+            .addAllUndeclaredKeys(undeclaredKeys)
+            .addAllUnreadableValues(unreadableValues)
+            .setExecutionTimeMs(System.currentTimeMillis() - startedAt)
+            .build());
+        out.onCompleted();
+      }
+    };
+  }
+
+  /**
+   * Streams a time-series answer, inside the caller's transaction when the request names one (issue #7370).
+   * <p>
+   * The dispatch is {@code streamQuery}'s rather than {@link #readInTransaction}'s: a server-streaming RPC
+   * produces no single value to hand back, so the whole stream - the row walk, the bounded
+   * {@code waitUntilReady} inside every {@link #emitTimeSeriesBatch}, and the terminal message - runs on the
+   * transaction's single-threaded executor, and this gRPC worker blocks on the future until it finishes. The
+   * refusals are the same as everywhere else: an unknown non-blank id is FAILED_PRECONDITION rather than a
+   * silent read outside the transaction the caller believes it is inside.
+   * <p>
+   * <b>What this does and does not change about what the caller reads.</b> It puts the read on the
+   * transaction's thread and against the transaction's own handle, which is the contract every other
+   * transaction-scoped RPC on this service carries. It does <i>not</i> make time-series samples appear or
+   * disappear with the caller's transaction, because they never did: {@code TimeSeriesShard.appendSamples}
+   * opens its own {@code begin}/{@code commit} around the mutable-bucket write, and an ArcadeDB nested
+   * transaction is an independent transaction rather than a savepoint, so an append made inside a caller's
+   * transaction is already durable and already visible to every other reader. Issue #7410 corrected
+   * {@code TimeSeriesEngine}'s javadoc, which used to claim the opposite; #7657 tracks whether the behaviour
+   * itself should change.
+   */
+  @Override
+  public void timeSeriesQuery(final TimeSeriesQueryRequest req, final StreamObserver<TimeSeriesQueryResult> resp) {
+    final ServerCallStreamObserver<TimeSeriesQueryResult> call = (ServerCallStreamObserver<TimeSeriesQueryResult>) resp;
+    final AtomicBoolean cancelled = new AtomicBoolean(false);
+    final AtomicBoolean serverTimedOut = new AtomicBoolean(false);
+    call.setOnCancelHandler(() -> cancelled.set(true));
+    // Set before every terminal in the try; `cancelled` is set asynchronously and cannot guard a throwing terminal.
+    boolean terminated = false;
+
+    Future<?> streamFuture = null;
+
+    ProtocolContext.set("grpc");
+    try {
+      final String incomingTxId = req.hasTransaction() ? req.getTransaction().getTransactionId() : null;
+      final TransactionContext txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials());
+      if (isUnknownSuppliedTransaction(incomingTxId, txCtx))
+        throw unknownTransactionStatus(incomingTxId).asRuntimeException();
+
+      if (txCtx == null)
+        streamTimeSeries(call, cancelled, serverTimedOut, req,
+            (DatabaseInternal) getDatabase(req.getDatabase(), req.getCredentials()));
+      else
+        try {
+          streamFuture = submitToActiveTransaction(txCtx, () -> {
+            streamTimeSeries(call, cancelled, serverTimedOut, req, (DatabaseInternal) txCtx.db);
+            return null;
+          });
+          streamFuture.get();
+        } catch (final ExecutionException e) {
+          // Surface the real failure - the resolution status, the RESOURCE_EXHAUSTED ceiling,
+          // requireTransactionStillActive's FAILED_PRECONDITION - instead of letting the catch below map every
+          // in-transaction stream fault to one opaque status.
+          throw rethrowCauseOf(e);
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+          terminated = true;
+          // A client cancel already closed the call, so it needs no terminal; either way the executor must stop
+          // streaming into it (issue #8752)
+          final boolean clientCancelled = cancelled.get();
+          // Flagged before taking the monitor, for the same fairness reason as in streamQuery
+          stopInTransactionStream(streamFuture, cancelled);
+          synchronized (call) {
+            if (!clientCancelled)
+              resp.onError(Status.CANCELLED
+                  .withDescription("TimeSeriesQuery was interrupted while streaming inside the transaction")
+                  .asRuntimeException());
+          }
+          return;
+        }
+
+      if (serverTimedOut.get()) {
+        // The consumer stopped reading and the bounded wait elapsed. Say so explicitly rather than letting the
+        // stream end as if it were complete, which would look like an empty tail to the client.
+        terminated = true;
+        resp.onError(Status.DEADLINE_EXCEEDED
+            .withDescription("TimeSeriesQuery aborted: the client transport was not ready in time")
+            .asRuntimeException());
+        return;
+      }
+      terminated = true;
+      if (!cancelled.get())
+        resp.onCompleted();
+    } catch (final Exception e) {
+      if (terminated)
+        logFailureAfterTerminal("TimeSeriesQuery", e);
+      else if (!cancelled.get())
+        sendFinalError(resp, mapError(e, "TimeSeriesQuery"), "TimeSeriesQuery");
+    } finally {
+      ProtocolContext.clear();
+    }
+  }
+
+  /**
+   * Stops a stream running on a transaction's executor after the handler waiting for it was interrupted (issue #8752):
+   * the producer checks {@code cancelled} before every row and every batch, so it quits at its next boundary instead of
+   * iterating the rest of the result set into a call the handler is about to close. {@code cancel(false)} only keeps a
+   * not-yet-started task from running; the thread is never interrupted, because that would reach the transaction's
+   * file I/O and close its channels.
+   */
+  private static void stopInTransactionStream(final Future<?> future, final AtomicBoolean cancelled) {
+    cancelled.set(true);
+    if (future != null)
+      future.cancel(false);
+  }
+
+  /**
+   * The catch-block terminal of a server-streaming handler. A client cancel can close the call between the
+   * asynchronous {@code cancelled} check and this send, so a failing {@code onError} is logged, never let escape.
+   */
+  private void sendFinalError(final StreamObserver<?> observer, final Throwable error, final String rpc) {
+    try {
+      observer.onError(error);
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.FINE, "%s: error terminal failed (client cancelled?): %s", e, rpc, e.getMessage());
+    }
+  }
+
+  /**
+   * Logs a failure raised after a streaming handler already sent (or attempted) its terminal. The terminal itself
+   * failing on a closed call is expected and stays at FINE; anything else - a requested commit failing after the
+   * DEADLINE_EXCEEDED terminal, say - is a real failure the client can no longer be told about.
+   */
+  private void logFailureAfterTerminal(final String rpc, final Exception e) {
+    if (e instanceof IllegalStateException || e instanceof StatusRuntimeException)
+      LogManager.instance().log(this, Level.FINE, "%s: terminal failed on a closed call (client cancelled?): %s", e, rpc,
+          e.getMessage());
+    else
+      LogManager.instance().log(this, Level.WARNING, "%s failed after its terminal was sent: %s", e, rpc, e.getMessage());
+  }
+
+  /** Ends a stream whose consumer stopped reading with DEADLINE_EXCEEDED. Never throws: the call may already be closed. */
+  private void sendStreamWriteTimeout(final ServerCallStreamObserver<?> scso) {
+    final long timeoutMs = serverConfiguration().getValueAsLong(GlobalConfiguration.SERVER_GRPC_STREAM_WRITE_TIMEOUT_MS);
+    sendFinalError(scso, Status.DEADLINE_EXCEEDED
+        .withDescription("gRPC stream aborted: client transport not ready within " + timeoutMs
+            + " ms (arcadedb.server.grpcStreamWriteTimeoutMs); slow or abandoned consumer")
+        .asRuntimeException(), "Stream query");
+  }
+
+  /**
+   * Resolves the request against {@code db} and streams either its rows or its aggregation buckets. Split out
+   * of {@link #timeSeriesQuery} so the identical body can run either inline on the gRPC worker or on a
+   * transaction's executor thread, against whichever database handle that choice implies.
+   */
+  private void streamTimeSeries(final ServerCallStreamObserver<TimeSeriesQueryResult> call,
+      final AtomicBoolean cancelled, final AtomicBoolean serverTimedOut, final TimeSeriesQueryRequest req,
+      final DatabaseInternal db) throws Exception {
+
+    final TypeResolution resolved = TimeSeriesGateway.resolveForRead(db, req.getType());
+    if (!resolved.isSuccess())
+      throw GrpcTimeSeriesSupport.resolutionFailure(req.getType(), resolved);
+
+    final TimeSeriesEngine engine = resolved.engine();
+    final List<ColumnDefinition> columns = resolved.columns();
+
+    // Unset means unbounded, which is not the same as 0: 0 is a real epoch timestamp.
+    final long fromTs = req.hasFromTimestamp() ? req.getFromTimestamp() : Long.MIN_VALUE;
+    final long toTs = req.hasToTimestamp() ? req.getToTimestamp() : Long.MAX_VALUE;
+    final TagFilter tagFilter = TimeSeriesGateway.buildTagFilter(db, GrpcTimeSeriesSupport.toTagMap(req.getTags()),
+        columns);
+
+    final int batchSize = req.getBatchSize() > 0 ? Math.min(req.getBatchSize(), TS_MAX_BATCH_SIZE)
+        : TS_DEFAULT_BATCH_SIZE;
+
+    if (req.hasAggregation())
+      streamTimeSeriesBuckets(call, cancelled, serverTimedOut, req, engine, columns, fromTs, toTs, tagFilter,
+          batchSize);
+    else
+      streamTimeSeriesRows(call, cancelled, serverTimedOut, req, engine, columns, fromTs, toTs, tagFilter,
+          batchSize);
+  }
+
+  /**
+   * Streams the raw rows of a time-series query.
+   * <p>
+   * <b>A client-stated {@code limit} bounds the FETCH</b> (issue #7663), through
+   * {@link TimeSeriesEngine#queryAscending}: every shard stops walking blocks once its own bound is satisfied, so
+   * {@code limit: 10} over an unbounded range costs O(shards x blocks touched) instead of O(matching rows). One
+   * row past the limit is fetched and never emitted - that extra row is what still tells a cut answer from a
+   * complete one, and so decides {@code truncated}.
+   * <p>
+   * A request stating NO limit keeps {@link TimeSeriesEngine#iterateQuery}, and that arm really does hold the
+   * whole range: {@code iterateQuery}'s own javadoc says {@code TimeSeriesSealedStore#iterateRange} materialises
+   * every matching row of the sealed layer before the iterator is returned, because the directory read lock has
+   * to be released before the caller iterates. What it saves against {@code query} is the second copy and the
+   * sort, not the series. This comment used to claim the opposite - one block per shard, bounded by the client's
+   * consumption - which was the next bug report rather than a description of the code.
+   */
+  private void streamTimeSeriesRows(final ServerCallStreamObserver<TimeSeriesQueryResult> call,
+      final AtomicBoolean cancelled, final AtomicBoolean serverTimedOut, final TimeSeriesQueryRequest req,
+      final TimeSeriesEngine engine, final List<ColumnDefinition> columns, final long fromTs, final long toTs,
+      final TagFilter tagFilter, final int batchSize) throws Exception {
+
+    // requireColumnIndices, not resolveColumnIndices: a 'fields' name that matches no column is refused rather
+    // than dropped (issue #7675), so a typo cannot silently narrow the projection - or, when NO name resolves,
+    // widen it to every column. The IllegalArgumentException reaches the client as INVALID_ARGUMENT, and it is
+    // raised BEFORE the first streamed message, so a client is never handed a plausible wrong set of columns.
+    final int[] columnIndices = TimeSeriesGateway.requireColumnIndices(req.getFieldsList(), columns);
+    final List<String> columnNames = TimeSeriesGateway.columnNames(columns, columnIndices);
+
+    // Same bounding contract as executeQuery: an explicit positive limit at or below the configured cap is the
+    // client's own bound and is honoured silently; the cap is otherwise a HARD ceiling a client cannot widen by
+    // asking for more, and exceeding it fails loudly instead of silently dropping rows.
+    //
+    // The ceiling is TimeSeriesQuery's own and not the unary ExecuteQuery one (issue #7390). The unary ceiling's
+    // default is deliberately the low one BECAUSE its response is a single gRPC message - the one property a
+    // server-streaming RPC does not have - so reading it here refused at a tenth of what the HTTP twin serves,
+    // and refused it mid-stream, after the client had already consumed part of the series.
+    final int configuredMax = serverConfiguration().getValueAsInteger(
+        GlobalConfiguration.SERVER_GRPC_TIMESERIES_MAX_RESULT_ROWS);
+    final boolean capEnabled = configuredMax > 0;
+    final int requestedLimit = req.getLimit();
+    // A limit that already exceeds the ceiling is refused HERE, before the first message: the answer is known
+    // without walking a row, and a client told up front can narrow its request, where one told at row
+    // `configuredMax` has already been handed a partial series that looks exactly like a complete one.
+    if (capEnabled && requestedLimit > configuredMax)
+      throw timeSeriesCeilingExceeded(requestedLimit + " rows were requested, more than the maximum of "
+          + configuredMax, TS_ROW_CEILING_REMEDY);
+    final boolean clientLimited = requestedLimit > 0;
+
+    // Issue #7663: the bound the client stated belongs to the FETCH, not to the emission. Reading it and then
+    // asking the engine for the whole range is what the HTTP twin did before #7336.
+    // The +1 is the row that decides `truncated` below and is never emitted. It cannot overflow while the ceiling
+    // is on - requestedLimit was proved <= configuredMax above - and the one case it could, a ceiling-less
+    // Integer.MAX_VALUE limit, is a request for everything: fetch it unbounded rather than wrap to a negative.
+    final int fetchLimit = requestedLimit == Integer.MAX_VALUE ? 0 : requestedLimit + 1;
+    final Iterator<Object[]> rows = clientLimited
+        ? engine.queryAscending(fromTs, toTs, columnIndices, tagFilter, fetchLimit, null).iterator()
+        : engine.iterateQuery(fromTs, toTs, columnIndices, tagFilter);
+
+    final List<TimeSeriesRow> batch = new ArrayList<>(Math.min(batchSize, 1024));
+    // Serialized size of what is in `batch`, so the message can be bounded by bytes and not only by rows.
+    // TimeSeriesRow memoizes its own size, so accumulating it here costs one field read per row.
+    int batchBytes = 0;
+    long emitted = 0;
+    boolean truncated = false;
+
+    while (rows.hasNext()) {
+      if (cancelled.get())
+        return;
+
+      if (clientLimited && emitted >= requestedLimit) {
+        // The loop condition already proved another row exists, so this answer really is cut short.
+        truncated = true;
+        break;
+      }
+      // Reached only by a request that stated NO limit: one that stated a limit was either bounded by it above
+      // or refused before the first message. The lazy walk cannot know the row count in advance, so this is the
+      // one case the ceiling still has to fire mid-stream - which is why `truncated` and `last` exist.
+      if (capEnabled && emitted >= configuredMax)
+        throw timeSeriesCeilingExceeded("the result exceeds the maximum of " + configuredMax + " rows",
+            TS_ROW_CEILING_REMEDY);
+
+      final TimeSeriesRow row = GrpcTimeSeriesSupport.toRow(rows.next());
+      batch.add(row);
+      batchBytes += row.getSerializedSize();
+      emitted++;
+
+      if (timeSeriesBatchIsFull(batch.size(), batchBytes, batchSize)) {
+        emitTimeSeriesBatch(call, cancelled, serverTimedOut, TimeSeriesQueryResult.newBuilder()
+            .setType(req.getType())
+            .addAllColumns(columnNames)
+            .addAllRows(batch)
+            .setRunningTotalEmitted(emitted)
+            .setLast(false));
+        if (cancelled.get())
+          return;
+        batch.clear();
+        batchBytes = 0;
+      }
+    }
+
+    // Always emit a terminal message, even with no rows left over: `last` is what tells the client the stream
+    // ended by exhausting the answer, and `truncated` only means anything on it.
+    emitTimeSeriesBatch(call, cancelled, serverTimedOut, TimeSeriesQueryResult.newBuilder()
+        .setType(req.getType())
+        .addAllColumns(columnNames)
+        .addAllRows(batch)
+        .setRunningTotalEmitted(emitted)
+        .setTruncated(truncated)
+        .setLast(true));
+  }
+
+  /**
+   * The refusal EVERY TimeSeriesQuery ceiling answers with - the two on the raw row path and the one on the
+   * aggregated bucket path - worded the same way and naming the setting that actually applies (issue #7390).
+   * <p>
+   * The remedy is a parameter rather than a constant because the three are not the same advice: a bucket count
+   * is narrowed by widening the interval, which does nothing for a row count. It is carried at all because
+   * RESOURCE_EXHAUSTED on its own tells a client nothing it can act on.
+   */
+  private static StatusRuntimeException timeSeriesCeilingExceeded(final String what, final String remedy) {
+    return Status.RESOURCE_EXHAUSTED
+        .withDescription("TimeSeriesQuery refused: " + what
+            + " (arcadedb.server.grpcTimeSeriesMaxResultRows); " + remedy)
+        .asRuntimeException();
+  }
+
+  /** The row-path remedy, shared by the up-front refusal and the mid-stream one. */
+  private static final String TS_ROW_CEILING_REMEDY =
+      "narrow the time range, add a tag filter, or lower the limit";
+
+  /**
+   * Streams the fixed-interval buckets of an aggregated time-series query. Unlike the raw path this cannot be
+   * lazy - the aggregation is computed across the whole range before any bucket exists - so the ceiling is
+   * checked against the bucket count up front, which is the only bound an aggregated answer has: a small
+   * bucketInterval over a wide range produces one row per bucket.
+   */
+  private void streamTimeSeriesBuckets(final ServerCallStreamObserver<TimeSeriesQueryResult> call,
+      final AtomicBoolean cancelled, final AtomicBoolean serverTimedOut, final TimeSeriesQueryRequest req,
+      final TimeSeriesEngine engine, final List<ColumnDefinition> columns, final long fromTs, final long toTs,
+      final TagFilter tagFilter, final int batchSize) throws Exception {
+
+    final TimeSeriesAggregation aggregation = req.getAggregation();
+    // Both refusals moved into TimeSeriesGateway (issue #7675): the RULE is now the one the two HTTP endpoints
+    // enforce as well, and the member is still named in THIS protocol's spelling. The status a client reads is
+    // unchanged - GrpcErrorMapper classifies an IllegalArgumentException as VALIDATION, which maps to
+    // INVALID_ARGUMENT - so what moved is where the rule lives, not what this RPC answers.
+    TimeSeriesGateway.requireBucketInterval(aggregation.getBucketIntervalMs(),
+        "TimeSeriesAggregation.bucket_interval_ms");
+    TimeSeriesGateway.requireAggregationRequests(aggregation.getRequestsCount(), "TimeSeriesAggregation.requests");
+
+    final List<MultiColumnAggregationRequest> requests = new ArrayList<>(aggregation.getRequestsCount());
+    final List<String> aliases = new ArrayList<>(aggregation.getRequestsCount());
+
+    for (final TimeSeriesAggregationRequest request : aggregation.getRequestsList()) {
+      final AggregationType type = GrpcTimeSeriesSupport.toAggregationType(request.getType());
+      final int columnIndex = TimeSeriesGateway.findColumnIndex(request.getField(), columns);
+      if (columnIndex < 0)
+        throw Status.INVALID_ARGUMENT
+            .withDescription("Field '" + request.getField() + "' not found in type").asRuntimeException();
+      try {
+        // Refused here rather than inside the engine, where it used to surface as zeros before compaction and an
+        // internal error after it (issue #7725). Rendered as INVALID_ARGUMENT, the same status the two refusals
+        // around it use, so a client reads one contract for a request it stated wrong.
+        TimeSeriesGateway.requireAggregatableColumn(columns.get(columnIndex), type);
+      } catch (final IllegalArgumentException e) {
+        throw Status.INVALID_ARGUMENT.withDescription(e.getMessage()).asRuntimeException();
+      }
+
+      // Same default alias as the HTTP endpoint, so the two protocols name the same computed column alike.
+      final String alias = request.getAlias().isEmpty()
+          ? request.getField() + "_" + type.name().toLowerCase(Locale.ROOT)
+          : request.getAlias();
+      // As on the two HTTP endpoints: the factory owns both rules a producer has to get right (issue #8140).
+      requests.add(MultiColumnAggregationRequest.of(columns, columnIndex, type, alias));
+      aliases.add(alias);
+    }
+
+    final int configuredMax = serverConfiguration().getValueAsInteger(
+        GlobalConfiguration.SERVER_GRPC_TIMESERIES_MAX_RESULT_ROWS);
+
+    // What the read actually did, published to whatever the server's metrics subsystem feeds (issue #7717).
+    // null - and therefore free - whenever metrics are off.
+    final AggregationMetrics readMetrics = TimeSeriesReadMetrics.start();
+
+    // The ceiling is carried INTO the scan, so a request that will be refused stops costing the whole range
+    // first (issue #7724). The engine stops one block past the ceiling, which leaves a result the check below
+    // necessarily refuses - it is over the ceiling by construction - so the refusal and its wording are
+    // unchanged and only its price differs.
+    final MultiColumnAggregationResult result;
+    try {
+      result = engine.aggregateMulti(fromTs, toTs, requests, aggregation.getBucketIntervalMs(),
+          TimeBucketGrid.normalizeOffset(aggregation.getBucketOriginMs(), aggregation.getBucketIntervalMs()), tagFilter,
+          readMetrics, configuredMax);
+    } finally {
+      TimeSeriesReadMetrics.publish(readMetrics, req.getDatabase(), req.getType(), TimeSeriesReadMetrics.SURFACE_GRPC);
+    }
+    final List<Long> timestamps = result.getBucketTimestamps();
+
+    if (configuredMax > 0 && timestamps.size() > configuredMax)
+      throw timeSeriesCeilingExceeded("the aggregation produced " + timestamps.size() + " buckets, more than the "
+          + "maximum of " + configuredMax, "widen bucket_interval_ms or narrow the time range");
+
+    final List<TimeSeriesBucket> batch = new ArrayList<>(Math.min(batchSize, 1024));
+    int batchBytes = 0;
+    long emitted = 0;
+
+    for (final long timestamp : timestamps) {
+      if (cancelled.get())
+        return;
+
+      final TimeSeriesBucket.Builder bucket = TimeSeriesBucket.newBuilder().setTimestamp(timestamp);
+      for (int r = 0; r < requests.size(); r++)
+        // NOT setDoubleValue: an absent MIN/MAX answers NaN, which a client would otherwise read as a number.
+        bucket.addValues(GrpcTimeSeriesSupport.toSampleValue(result.getValue(timestamp, r)));
+      final TimeSeriesBucket built = bucket.build();
+      batch.add(built);
+      batchBytes += built.getSerializedSize();
+      emitted++;
+
+      if (timeSeriesBatchIsFull(batch.size(), batchBytes, batchSize)) {
+        emitTimeSeriesBatch(call, cancelled, serverTimedOut, TimeSeriesQueryResult.newBuilder()
+            .setType(req.getType())
+            .addAllAggregations(aliases)
+            .addAllBuckets(batch)
+            .setRunningTotalEmitted(emitted)
+            .setLast(false));
+        if (cancelled.get())
+          return;
+        batch.clear();
+        batchBytes = 0;
+      }
+    }
+
+    emitTimeSeriesBatch(call, cancelled, serverTimedOut, TimeSeriesQueryResult.newBuilder()
+        .setType(req.getType())
+        .addAllAggregations(aliases)
+        .addAllBuckets(batch)
+        .setRunningTotalEmitted(emitted)
+        .setLast(true));
+  }
+
+  /**
+   * Sends one message, first waiting - with a bound - for the transport to be ready, so a slow or abandoned
+   * consumer cannot make this server buffer the whole answer on its behalf. A cancel racing the send is
+   * absorbed into {@code cancelled} rather than escaping as an exception, exactly as {@code safeOnNext} does
+   * for {@code streamQuery}.
+   */
+  private void emitTimeSeriesBatch(final ServerCallStreamObserver<TimeSeriesQueryResult> call,
+      final AtomicBoolean cancelled, final AtomicBoolean serverTimedOut,
+      final TimeSeriesQueryResult.Builder payload) {
+    waitUntilReady(call, cancelled, serverTimedOut);
+    final TimeSeriesQueryResult message = payload.build();
+    // Same monitor as the interruption terminal in timeSeriesQuery (issue #8752)
+    synchronized (call) {
+      if (cancelled.get())
+        return;
+      try {
+        call.onNext(message);
+      } catch (final StatusRuntimeException e) {
+        if (e.getStatus().getCode() == Status.Code.CANCELLED) {
+          cancelled.set(true);
+          return;
+        }
+        throw e;
+      }
+    }
+  }
+
+  /**
+   * The newest sample of a type, inside the caller's transaction when the request names one (issue #7370).
+   * Same contract, and the same caveat about what it does not change, as {@link #timeSeriesQuery}.
+   */
+  @Override
+  public void timeSeriesLatest(final TimeSeriesLatestRequest req,
+      final StreamObserver<TimeSeriesLatestResponse> resp) {
+    boolean responded = false;
+
+    ProtocolContext.set("grpc");
+    try {
+      final TimeSeriesLatestResponse response = readInTransaction(
+          req.hasTransaction() ? req.getTransaction().getTransactionId() : null,
+          req.getDatabase(), req.getCredentials(), db -> latestOf(req, (DatabaseInternal) db));
+
+      resp.onNext(response);
+      responded = true;
+      resp.onCompleted();
+    } catch (final Exception e) {
+      if (!responded)
+        resp.onError(mapError(e, "TimeSeriesLatest"));
+    } finally {
+      ProtocolContext.clear();
+    }
+  }
+
+  /** Builds the TimeSeriesLatest answer against {@code db}, whichever handle {@link #readInTransaction} chose. */
+  private static TimeSeriesLatestResponse latestOf(final TimeSeriesLatestRequest req, final DatabaseInternal db)
+      throws IOException {
+    final TypeResolution resolved = TimeSeriesGateway.resolveForRead(db, req.getType());
+    if (!resolved.isSuccess())
+      throw GrpcTimeSeriesSupport.resolutionFailure(req.getType(), resolved);
+
+    final List<ColumnDefinition> columns = resolved.columns();
+    final TagFilter tagFilter = TimeSeriesGateway.buildTagFilter(db, GrpcTimeSeriesSupport.toTagMap(req.getTags()),
+        columns);
+    // What the read actually did, published to whatever the server's metrics subsystem feeds (issue #7717),
+    // under the same surface tag its HTTP sibling uses. Without this the new counters would answer for
+    // GET /ts/{db}/latest and stay silent for the RPC that asks the identical question, which is the sort of
+    // half-instrumented surface that makes a dashboard lie.
+    final AggregationMetrics readMetrics = TimeSeriesReadMetrics.start();
+    final Object[] latest;
+    try {
+      latest = TimeSeriesGateway.latest(resolved.engine(), tagFilter, readMetrics);
+    } finally {
+      TimeSeriesReadMetrics.publish(readMetrics, db.getName(), req.getType(), TimeSeriesReadMetrics.SURFACE_TS_LATEST);
+    }
+
+    final TimeSeriesLatestResponse.Builder response = TimeSeriesLatestResponse.newBuilder()
+        .setType(req.getType())
+        .addAllColumns(TimeSeriesGateway.columnNames(columns, null))
+        .setFound(latest != null);
+    if (latest != null)
+      response.setLatest(GrpcTimeSeriesSupport.toRow(latest));
+
+    return response.build();
+  }
+
+  /** Renders a gateway write report as the summary the unary write RPC answers with. */
+  private static TimeSeriesWriteSummary toWriteSummary(final WriteReport report, final int received,
+      final long startedAt) {
+    return TimeSeriesWriteSummary.newBuilder()
+        .setReceived(received)
+        .setWritten(report.written())
+        .setDropped(report.dropped())
+        .addAllUnknownTypes(report.unknownTypes())
+        .addAllNonTimeSeriesTypes(report.nonTimeSeriesTypes())
+        .addAllUnavailableTypes(report.unavailableTypes())
+        .addAllUndeclaredKeys(report.undeclaredKeys())
+        .addAllUnreadableValues(report.unreadableValues())
+        .setExecutionTimeMs(System.currentTimeMillis() - startedAt)
+        .build();
+  }
+
+  /**
+   * Builds the trailers that carry a failed load's partial-commit counters. The whole point of them is that a
+   * caller can reconcile instead of re-sending, so they have to count what is durable and nothing more.
+   * <p>
+   * That makes the edge count a different number from the one the success path reports. {@code counts[1]} is
+   * incremented when an edge record is <i>buffered</i>, and a buffered edge is not a created one: outgoing
+   * edges reach the database in {@code commitEvery}-sized flushes, and the incoming direction is connected at
+   * {@link GraphBatch#close()}. A load that dies before or during either still holds buffered edges that never
+   * landed, and reporting those as committed would make a caller re-send too little and lose them silently -
+   * exactly the failure these counters exist to prevent. The batch's own {@code totalEdgesCreated} advances
+   * only after a flush has committed, so it is what gets reported here. Vertices need no such care:
+   * {@code counts[0]} is only advanced by {@code createVertices}, which returns after its commit.
+   * <p>
+   * The id mapping itself is never attached - trailers are bounded far below a message, and a caller
+   * reconciling a failed load re-reads the database rather than trusting a mapping the failure may have cut
+   * short - so {@code id_mapping_omitted} is always set here, and means "not in this message" rather than the
+   * success path's narrower "dropped because it exceeded the cap".
+   *
+   * @param batch the batch the load was running on, or null if it never got one or has already been abandoned
+   */
+  private static Metadata partialCommitTrailer(final GraphBatch batch, final long[] counts,
+      final Map<String, RID> tempIdMap, final long startedAt) {
+    final long edgesCommitted = batch != null ? batch.getTotalEdgesCreated() : 0;
+
+    final Metadata trailers = new Metadata();
+    trailers.put(GraphBatchProtocol.RESULT_TRAILER, GraphBatchResult.newBuilder()
+        .setVerticesCreated(counts[0])
+        .setEdgesCreated(edgesCommitted)
+        .setElapsedMs(System.currentTimeMillis() - startedAt)
+        .setIdMappingSize(tempIdMap.size())
+        .setIdMappingOmitted(true)
+        .setPartialCommit(counts[0] > 0 || edgesCommitted > 0)
+        .build());
+    return trailers;
+  }
+
+  /**
+   * The refusal a follower answers with when an RPC may only run on the cluster leader (issue #6091). Raising
+   * the engine's own {@link ServerIsNotTheLeaderException} through the shared mapper rather than assembling a
+   * status here is what keeps an explicit leadership check and an engine-raised refusal - a schema change the
+   * replicated database rejects on a follower - indistinguishable to a caller (issue #6183): same status, same
+   * trailers, same typed exception rebuilt on the client. All that is left to choose here is the wording.
+   */
+  private StatusRuntimeException notTheLeader(final String rpc, final String why) {
+    return mapError(new ServerIsNotTheLeaderException("this server is not the cluster leader and " + why, null), rpc);
+  }
+
+  /** This server's HA plugin, or null when HA is inactive: the source of the leader address on a refusal. */
+  private HAServerPlugin ha() {
+    return arcadeServer != null ? arcadeServer.getHA() : null;
+  }
+
+  /**
+   * Every failure this service answers with, mapped in ONE place.
+   * <p>
+   * It was 20-odd direct {@code GrpcErrorMapper.toStatusRuntimeException(...)} calls, half of which passed
+   * {@link #ha()} and half of which did not - so a leader refusal was actionable or not depending on which RPC
+   * raised it - and none of which applied the server's production-mode concealment. Routing them through a single
+   * method is what makes both of those one decision rather than twenty (issue #7472).
+   */
+  private StatusRuntimeException mapError(final Throwable t, final String contextPrefix) {
+    return GrpcErrorMapper.toStatusRuntimeException(t, contextPrefix, ha(), concealErrors());
+  }
+
+  /**
+   * Whether this server conceals the free-form part of an error from the client. Null-tolerant for the embedded and
+   * test constructions that pass no server: no server means no configured mode, and the verbose answer is what the
+   * pre-#7472 behaviour was.
+   */
+  private boolean concealErrors() {
+    return arcadeServer != null && arcadeServer.isProductionMode();
+  }
+
+  /**
+   * A description for a failure this service maps DIRECTLY - keeping a status code it chose deliberately rather
+   * than one {@link GrpcErrorMapper} would classify - with the exception's own text concealed in production.
+   * <p>
+   * {@link #mapError} covers everything that goes through the mapper. These do not, because the status is the
+   * point: a rollback failure is {@code ABORTED} whatever the cause was, and a batch already owning the database
+   * is {@code FAILED_PRECONDITION}. Concealment still applies, because the leaking part is the MESSAGE and it is
+   * engine text either way (PR #7755 review).
+   * <p>
+   * Logs the throwable before returning, so the "check the server log" the concealed text promises is true. That
+   * promise is the whole reason concealment is acceptable: with it the operator still has the detail, without it
+   * the failure is simply gone.
+   */
+  private String concealable(final String prefix, final Throwable e) {
+    return GrpcErrorMapper.concealableDescription(this, prefix, e, concealErrors());
+  }
+
+  private Object[] toPropertyArray(final Map<String, GrpcValue> properties) {
+    final Object[] result = new Object[properties.size() * 2];
+    int i = 0;
+    for (final Map.Entry<String, GrpcValue> entry : properties.entrySet()) {
+      result[i++] = entry.getKey();
+      result[i++] = GrpcTypeConverter.fromGrpcValue(entry.getValue());
+    }
+    return result;
+  }
+
+  private RID resolveRef(final String ref, final Database db, final Map<String, RID> tempIdMap) {
+    if (ref == null || ref.isEmpty())
+      throw new IllegalArgumentException("Edge record is missing from_ref or to_ref");
+    if (ref.charAt(0) == '#') {
+      final int colonIdx = ref.indexOf(':');
+      if (colonIdx < 0)
+        throw new IllegalArgumentException("Malformed RID '" + ref + "'");
+      final int bucketId = Integer.parseInt(ref.substring(1, colonIdx));
+      final long position = Long.parseLong(ref.substring(colonIdx + 1));
+      return db.newRID(bucketId, position);
+    }
+    final RID rid = tempIdMap.get(ref);
+    if (rid == null)
+      throw new IllegalArgumentException("Unknown temporary ID '" + ref + "'. Vertices must appear before edges that reference them");
+    return rid;
+  }
+
+  private int flushVertexBatch(final GraphBatch batch, final String typeName,
+      final List<Object[]> propsBatch, final List<String> tempIds, final Map<String, RID> tempIdMap) {
+    final int count = propsBatch.size();
+    final Object[][] propsArray = propsBatch.toArray(new Object[count][]);
+    final RID[] rids = batch.createVertices(typeName, propsArray);
+    for (int i = 0; i < count; i++) {
+      final String tempId = tempIds.get(i);
+      if (tempId != null)
+        tempIdMap.put(tempId, rids[i]);
+    }
+    propsBatch.clear();
+    tempIds.clear();
+    return count;
+  }
+
+  private void processEdge(final GraphBatch batch, final GraphBatchRecord rec, final Database db,
+      final Map<String, RID> tempIdMap) {
+    final RID srcRID = resolveRef(rec.getFromRef(), db, tempIdMap);
+    final RID dstRID = resolveRef(rec.getToRef(), db, tempIdMap);
+    if (rec.getPropertiesMap().isEmpty())
+      batch.newEdge(srcRID, rec.getTypeName(), dstRID);
+    else
+      batch.newEdge(srcRID, rec.getTypeName(), dstRID, toPropertyArray(rec.getPropertiesMap()));
+  }
+
+  private void configureGraphBatchOptions(final GraphBatch.Builder builder, final GraphBatchOptions opts) {
+    if (opts == null)
+      return;
+    if (opts.getBatchSize() > 0)
+      builder.withBatchSize(opts.getBatchSize());
+    if (opts.getLightEdges())
+      builder.withLightEdges(true);
+    if (opts.getWal())
+      builder.withWAL(true);
+    // Only need to disable: builder defaults to true; setting true explicitly is a no-op
+    if (opts.hasParallelFlush() && !opts.getParallelFlush())
+      builder.withParallelFlush(false);
+    if (opts.hasPreAllocateEdgeChunks() && !opts.getPreAllocateEdgeChunks())
+      builder.withPreAllocateEdgeChunks(false);
+    if (opts.getEdgeListInitialSize() > 0)
+      builder.withEdgeListInitialSize(opts.getEdgeListInitialSize());
+    if (opts.hasBidirectional() && !opts.getBidirectional())
+      builder.withBidirectional(false);
+    if (opts.getCommitEvery() > 0)
+      builder.withCommitEvery(opts.getCommitEvery());
+    if (opts.getExpectedEdgeCount() > 0)
+      builder.withExpectedEdgeCount(opts.getExpectedEdgeCount());
+    // Zero is a setting here, not an absence: no retries, and no back-off before the first one.
+    if (opts.hasCommitRetries())
+      builder.withCommitRetries(opts.getCommitRetries());
+    if (opts.hasCommitRetryDelayMs())
+      builder.withCommitRetryDelay(opts.getCommitRetryDelayMs());
+  }
+
+  private void closeQuietly(final GraphBatch batch) {
+    if (batch != null) {
+      try { batch.close(); } catch (final Exception ignored) { }
+    }
+  }
+
+  /**
+   * Minimal consistency check: same "contract" for the stream.
+   */
+  private boolean sameInsertContract(InsertOptions a, InsertOptions b) {
+    if (a == null || b == null)
+      return a == b;
+    // lock down the knobs that must not change mid-stream
+    if (a.getTargetClass() != null && !a.getTargetClass().equals(b.getTargetClass()))
+      return false;
+    if (a.getConflictMode() != b.getConflictMode())
+      return false;
+    if (a.getTransactionMode() != b.getTransactionMode())
+      return false;
+    // You can also compare key/update columns if you require strict equality:
+    if (!a.getKeyColumnsList().equals(b.getKeyColumnsList()))
+      return false;
+    if (!a.getUpdateColumnsOnConflictList().equals(b.getUpdateColumnsOnConflictList()))
+      return false;
+    return true;
+  }
+
+  @Override
+  public StreamObserver<InsertRequest> insertBidirectional(StreamObserver<InsertResponse> resp) {
+    final ServerCallStreamObserver<InsertResponse> call = (ServerCallStreamObserver<InsertResponse>) resp;
+    call.disableAutoInboundFlowControl();
+
+    // gRPC StreamObserver is not thread-safe and the single-threaded executor below dispatches
+    // database work off the gRPC inbound thread. Funnel every write/terminal call through one
+    // serialization point so a cancellation or duplicate terminal can never interleave on the call.
+    final SynchronizedStreamObserver<InsertResponse> out = new SynchronizedStreamObserver<>(resp);
+
+    final AtomicReference<InsertContext> ref = new AtomicReference<>();
+    final AtomicBoolean cancelled = new AtomicBoolean(false);
+    final AtomicBoolean started = new AtomicBoolean(false);
+    // Issue #6795: the external TransactionContext resolved from Start.transaction, if any. CHUNK dispatches
+    // its insertRows() call onto this transaction's own dedicated executor (mirroring insertStream/bulkInsert),
+    // since the ArcadeDB transaction begun there is bound via ThreadLocal to that executor's thread, not to
+    // this stream's own streamExecutor thread.
+    final AtomicReference<TransactionContext> extTxCtxRef = new AtomicReference<>();
+
+    // Issue #5041 (CON-1): capture the gRPC Context here, on the inbound thread where the auth
+    // interceptor has attached it, so the header/Bearer-authenticated user (USER_CONTEXT_KEY) is
+    // visible to resolvedUsername() on the single-thread executor below. Without this the executor
+    // thread runs under Context.ROOT and header-only auth resolves to null.
+    final Context grpcContext = Context.current();
+
+    // Single-threaded executor ensures all database operations for this stream happen on the same thread.
+    // This is critical because ArcadeDB transactions are ThreadLocal - if begin() and commit() happen
+    // on different threads, the transaction context is lost.
+    final ExecutorService streamExecutor = Executors.newSingleThreadExecutor(r -> {
+      Thread t = new Thread(r, "grpc-bidi-stream-" + System.nanoTime());
+      t.setDaemon(true);
+      return t;
+    });
+
+    // Send responses directly - gRPC handles backpressure internally for server-side.
+    // Using a queue with isReady() check doesn't work well when sending from a non-gRPC thread
+    // because isReady() may return false, causing responses to be stuck.
+    final Consumer<InsertResponse> sendResponse = out::onNext;
+
+    // Issue #9875: listed by "list queries" from START to the end of the stream, and stopped by "terminate query"
+    final StreamingLoadEntry entry = new StreamingLoadEntry(runningQueries(), "InsertBidirectional");
+
+    // Ends a terminated load on the stream's executor, where its transaction lives: what the mode can still retract is
+    // retracted, the client is told, and the entry goes. Once: whatever runs it next finds no context left
+    final Runnable endTerminated = () -> {
+      final InsertContext ctx = ref.getAndSet(null);
+      final String outcome = terminatedInsertOutcome(ctx != null ? ctx.opts : null, extTxCtxRef.get() != null);
+      try {
+        if (ctx != null) {
+          sessionWatermark.remove(ctx.sessionId);
+          retractTerminatedInsert(ctx, extTxCtxRef.get(), entry);
+        }
+        out.onError(mapError(entry.terminated(outcome), "insertBidirectional"));
+      } finally {
+        entry.close();
+        streamExecutor.shutdown();
+      }
+    };
+
+    // Cleanup helper that can be called multiple times safely
+    final Runnable cleanupAndShutdown = () -> {
+      cancelled.set(true);
+      out.markTerminated();
+      try {
+        streamExecutor.submit(grpcContext.wrap(() -> {
+          final InsertContext ctx = ref.getAndSet(null);
+          if (ctx != null) {
+            sessionWatermark.remove(ctx.sessionId);
+            ctx.closeQuietly();
+          }
+          entry.close();
+        }));
+      } catch (RejectedExecutionException ignore) {
+        // Executor already shut down - cleanup was already done
+        entry.close();
+      }
+      streamExecutor.shutdown();
+    };
+
+    call.setOnCancelHandler(cleanupAndShutdown);
+
+    call.request(1);
+
+    return new StreamObserver<>() {
+      @Override
+      public void onNext(InsertRequest reqMsg) {
+        if (cancelled.get())
+          return;
+
+        // Process every message on the single-threaded executor so the transaction ThreadLocal
+        // context is preserved. Issue #5041 (CON-1): the task is wrapped with the captured gRPC
+        // Context at submit time so header/Bearer auth survives the thread hop.
+        final Runnable task = () -> {
+          if (cancelled.get())
+            return;
+
+          // Bound for the message: the rows' checks and the commits it attempts - on this thread or on the client
+          // transaction's - obey a termination (issue #9875)
+          final StreamingLoadEntry.Bound bound = entry.bind();
+          try {
+            switch (reqMsg.getMsgCase()) {
+
+              case START -> {
+                if (!started.compareAndSet(false, true)) {
+                  out.onError(
+                      Status.FAILED_PRECONDITION.withDescription("insertBidirectional: START already received").asException());
+                  // Issue #5041: this is a terminal error - clean up any in-flight context (rolling
+                  // back its transaction) and stop the per-stream executor so its thread does not leak.
+                  final InsertContext existing = ref.getAndSet(null);
+                  if (existing != null) {
+                    sessionWatermark.remove(existing.sessionId);
+                    existing.closeQuietly();
+                  }
+                  entry.close();
+                  streamExecutor.shutdown();
+                  return;
+                }
+
+                final Start startMsg = reqMsg.getStart();
+                final InsertOptions opts = defaults(startMsg.getOptions());
+
+                // Issue #6795: honour Start.transaction, mirroring insertStream/bulkInsert. Before this,
+                // insertBidirectional always began its OWN transaction (getStart().getTransaction() was never
+                // read), so rows never joined the caller's transaction and a client rollback could not undo them.
+                final boolean hasTx = startMsg.hasTransaction();
+                final String incomingTxId = hasTx ? startMsg.getTransaction().getTransactionId() : "";
+                final TransactionContext txCtx;
+                try {
+                  txCtx = resolveAuthorizedTransaction(incomingTxId, startMsg.getCredentials());
+                } catch (final StatusRuntimeException sre) {
+                  out.onError(sre);
+                  streamExecutor.shutdown();
+                  return;
+                }
+
+                if (isUnknownSuppliedTransaction(incomingTxId, txCtx)) {
+                  out.onError(unknownTransactionStatus(incomingTxId).asException());
+                  streamExecutor.shutdown();
+                  return;
+                }
+
+                // External transaction: skip begin/commit/rollback (the caller's TransactionContext owns the
+                // lifecycle) and, below, dispatch CHUNK's insertRows() onto its own dedicated executor. COMMIT's
+                // ctx.flushCommit(true) is already a no-op for an external transaction (InsertContext.close()
+                // too), so the stream's own COMMIT/half-close never touches the caller's transaction.
+                final InsertContext ctx = txCtx != null ? new InsertContext(txCtx.db, opts) : new InsertContext(opts);
+                ctx.startedAt = System.currentTimeMillis();
+                ctx.totals = new Counts();
+
+                ref.set(ctx);
+                extTxCtxRef.set(txCtx);
+                sessionWatermark.put(ctx.sessionId, 0L);
+
+                // Once the database has authenticated the caller: the entry names who runs the load, and where. A
+                // termination is carried out on this executor, after the message running now, which sees it by itself
+                entry.open(ctx.db.getName(), resolvedUsername(startMsg.getCredentials()), txCtx != null ? txCtx.txId : null,
+                    () -> insertLoadText("InsertBidirectional", opts, ctx.sessionId), () -> {
+                      // Messages queued behind the running one now return at once, so endTerminated, queued last, is
+                      // what closes the entry - unless the running message sees the termination and runs it first
+                      cancelled.set(true);
+                      try {
+                        streamExecutor.submit(grpcContext.wrap(endTerminated));
+                      } catch (final RejectedExecutionException ignore) {
+                        // The stream already ended, and whatever ended it closes the entry
+                      }
+                    });
+
+                sendResponse.accept(
+                    InsertResponse.newBuilder().setStarted(Started.newBuilder().setSessionId(ctx.sessionId).build()).build());
+
+                // pull next message
+                call.request(1);
+              }
+
+              case CHUNK -> {
+                final InsertContext ctx = require(ref.get(), "session not started");
+                final InsertChunk c = reqMsg.getChunk();
+
+                // idempotent replay guard
+                final long hi = sessionWatermark.getOrDefault(ctx.sessionId, 0L);
+
+                if (c.getChunkSeq() <= hi) {
+
+                  out.onNext(InsertResponse.newBuilder().setBatchAck(BatchAck.newBuilder().setSessionId(ctx.sessionId)
+                      .setChunkSeq(c.getChunkSeq()).setInserted(0).setUpdated(0).setIgnored(0).setFailed(0).build()).build());
+
+                  call.request(1);
+                  return;
+                }
+
+                Counts perChunk;
+                try {
+                  if (ctx.externalTransaction) {
+                    // Issue #6795: dispatch onto the external transaction's own dedicated executor, the same
+                    // way insertStream/bulkInsert do - the transaction begun there is bound via ThreadLocal to
+                    // that executor's thread, not to this stream's streamExecutor thread. Also touches the
+                    // transaction (issue #6755's fix for insertStream): resolveAuthorizedTransaction only ran
+                    // once, on START, so later chunks must refresh it themselves or the idle reaper can reap a
+                    // transaction that is still actively receiving chunks.
+                    final TransactionContext extTxCtx = extTxCtxRef.get();
+                    extTxCtx.touch();
+                    try {
+                      perChunk = submitToActiveTransaction(extTxCtx, () -> insertRows(ctx, c.getRowsList().iterator())).get();
+                    } catch (final ExecutionException ee) {
+                      final Throwable cause = ee.getCause();
+                      throw cause instanceof Exception ex ? ex : ee;
+                    }
+                  } else
+                    perChunk = insertRows(ctx, c.getRowsList().iterator());
+                  ctx.totals.add(perChunk);
+                  sessionWatermark.put(ctx.sessionId, c.getChunkSeq());
+
+                  sendResponse.accept(InsertResponse.newBuilder()
+                      .setBatchAck(BatchAck.newBuilder().setSessionId(ctx.sessionId).setChunkSeq(c.getChunkSeq())
+                          .setInserted(perChunk.inserted).setUpdated(perChunk.updated).setIgnored(perChunk.ignored)
+                          .setFailed(perChunk.failed).addAllErrors(perChunk.errors).build())
+                      .build());
+
+                } catch (Exception e) {
+                  // Terminated: not a failed chunk to acknowledge, but the end of the load, which the finally below
+                  // carries out
+                  if (entry.isTerminated())
+                    return;
+                  // surface as failed chunk and continue (or switch to resp.onError(...) if you
+                  // want to fail fast)
+
+                  perChunk = new Counts();
+
+                  perChunk.failed = c.getRowsCount();
+
+                  // A whole-chunk exception is transaction-level, not attributable to a single row, so report
+                  // row_index=-1 ("not applicable") per the InsertError contract, matching the non-bidi
+                  // insertStream path. Per-row failures are already reported chunk-relative inside insertRows.
+                  // A follower's refusal of the chunk's commit is NOT_LEADER with the leader's address, not a
+                  // server fault (issue #9930)
+                  perChunk.errors.add(insertError(-1, "DB_ERROR", e));
+                  ctx.totals.add(perChunk);
+                  // intentionally do not advance watermark on failure; client may replay safely
+
+                  sendResponse.accept(InsertResponse.newBuilder()
+                      .setBatchAck(BatchAck.newBuilder().setSessionId(ctx.sessionId).setChunkSeq(c.getChunkSeq())
+                          .setInserted(perChunk.inserted).setUpdated(perChunk.updated).setIgnored(perChunk.ignored)
+                          .setFailed(perChunk.failed).addAllErrors(perChunk.errors).build())
+                      .build());
+                }
+
+                call.request(1);
+              }
+
+              case COMMIT -> {
+                final InsertContext ctx = require(ref.get(), "session not started");
+                try {
+                  ctx.flushCommit(true); // commit unless validate_only in your InsertContext logic
+                  final InsertSummary sum = ctx.summary(ctx.totals, ctx.startedAt);
+                  out.onNext(InsertResponse.newBuilder().setCommitted(Committed.newBuilder().setSummary(sum).build()).build());
+                  out.onCompleted();
+                } catch (Exception e) {
+                  out.onError(mapError(e, "commit"));
+                } finally {
+                  sessionWatermark.remove(ctx.sessionId);
+                  ctx.closeQuietly();
+                  ref.set(null);
+                  entry.close();
+                  // Issue #5041: COMMIT (success or failure) is terminal - stop the per-stream
+                  // executor so its thread does not leak when the client does not half-close.
+                  streamExecutor.shutdown();
+                }
+              }
+
+              case MSG_NOT_SET -> {
+                // ignore
+                call.request(1);
+              }
+            }
+          } catch (Exception unexpected) {
+            // defensive: fail fast on unexpected exceptions
+            out.onError(mapError(unexpected, "insertBidirectional"));
+            final InsertContext ctx = ref.getAndSet(null);
+            if (ctx != null) {
+              sessionWatermark.remove(ctx.sessionId);
+              ctx.closeQuietly();
+            }
+            entry.close();
+            // Issue #5041: an unexpected failure is terminal - stop the per-stream executor so its
+            // thread does not leak after the error is delivered to the client.
+            streamExecutor.shutdown();
+          } finally {
+            bound.close();
+            // Seen by the message, or requested while it ran: the load ends here
+            if (entry.isTerminated())
+              endTerminated.run();
+          }
+        };
+
+        // Issue #5041 (CON-4): guard the submit against a RejectedExecutionException thrown when a
+        // racing cancel shut the executor down between the cancelled check above and this submit
+        // (onCompleted already guards this).
+        try {
+          streamExecutor.submit(grpcContext.wrap(task));
+        } catch (final RejectedExecutionException ignore) {
+          // a racing cancel shut the executor down; drop the message instead of throwing out of the callback
+        }
+      }
+
+      @Override
+      public void onError(Throwable t) {
+        cleanupAndShutdown.run();
+      }
+
+      @Override
+      public void onCompleted() {
+        // Issue #5041 (TX-6): half-close WITHOUT an explicit COMMIT must roll back. The previous
+        // flushCommit(false) actually COMMITTED the buffered rows for PER_ROW/PER_BATCH
+        // (db.commit();db.begin()) and left the open transaction leaked for PER_STREAM, contradicting
+        // the "commit only on explicit COMMIT" contract. closeQuietly() -> close() rebinds and rolls
+        // back the still-open transaction (a no-op if a prior per-batch commit already terminated it)
+        // for every mode, then drops the thread-local context - a single rollback path.
+        try {
+          streamExecutor.submit(grpcContext.wrap(() -> {
+            final InsertContext ctx = ref.getAndSet(null);
+            if (ctx != null) {
+              sessionWatermark.remove(ctx.sessionId);
+              ctx.closeQuietly();
+            }
+            entry.close();
+          }));
+        } catch (RejectedExecutionException ignore) {
+          // Executor already shut down
+          entry.close();
+        }
+        streamExecutor.shutdown();
+      }
+    };
+  }
+
+  private Object recordValue(final GrpcRecord r, final String col) {
+    final GrpcValue v = r.getPropertiesMap().get(col);
+    return v == null ? null : fromGrpcValue(v);
+  }
+
+  // Merge incoming values onto the matched record (explicit update_columns, else all non-key props).
+  // Skips @-fields and absent/null columns (so a field cannot be nulled here), and edge out/in -
+  // writing those via set() would bypass the graph engine's vertex edge-list bookkeeping.
+  private void applyConflictUpdates(final InsertContext ctx, final GrpcRecord r, final boolean isEdge,
+      final MutableDocument existing) {
+    final boolean mergeAll = ctx.updateCols.isEmpty();
+    final Iterable<String> cols = mergeAll ? r.getPropertiesMap().keySet() : ctx.updateCols;
+    for (final String col : cols) {
+      if (col.startsWith("@"))
+        continue;
+      if (mergeAll && ctx.keyColsSet.contains(col))
+        continue;
+      if (isEdge && ("out".equals(col) || "in".equals(col)))
+        continue;
+      final Object value = recordValue(r, col);
+      if (value == null)
+        continue;
+      existing.set(col, value);
+    }
+  }
+
+  // Backtick-quote a client-supplied identifier (target class / key column) so it cannot inject SQL;
+  // values stay parameterized via '?'. Embedded backticks are escaped per the SQL grammar, which
+  // also requires at least one character between the backticks.
+  private static String quoteName(final String name) {
+    if (name == null || name.isEmpty())
+      throw new IllegalArgumentException("SQL identifier must not be empty");
+    return Identifier.quote(name);
+  }
+
+  /** What an upsert by key did: a veto is not "no match", or the caller would insert a second record for the key. */
+  private enum UpsertOutcome {NO_MATCH, UPDATED, VETOED}
+
+  // Match an existing row by key and merge onto it; NO_MATCH when none matched (caller then inserts).
+  // MutableVertex and MutableEdge both extend MutableDocument, so asDocument().modify() returns the
+  // record's real mutable subtype; saveReportingVeto() therefore persists a vertex/edge through its own path.
+  private UpsertOutcome tryUpsertByRecord(final InsertContext ctx, final GrpcRecord r, final boolean isEdge) {
+    final List<String> keys = ctx.keyCols;
+    if (keys.isEmpty())
+      return UpsertOutcome.NO_MATCH;
+
+    final String where = String.join(" AND ", keys.stream().map(k -> quoteName(k) + " = ?").toList());
+    final Object[] params = keys.stream().map(k -> recordValue(r, k)).toArray();
+
+    try (final ResultSet rs = ctx.db.query("sql", "SELECT FROM " + quoteName(ctx.opts.getTargetClass()) + " WHERE " + where, params)) {
+      if (!rs.hasNext())
+        return UpsertOutcome.NO_MATCH;
+
+      final Result res = rs.next();
+      if (!res.isElement())
+        return UpsertOutcome.NO_MATCH;
+
+      final MutableDocument existing = res.getElement().get().asDocument().modify();
+      // The upsert writes the request's values, not values computed from the record read: no stale-read refusal (#8610)
+      existing.clearBasedOnStaleRead();
+      applyConflictUpdates(ctx, r, isEdge, existing);
+      // an update a BeforeRecordUpdateListener vetoed is not counted as one (issue #9974)
+      return existing.saveReportingVeto() ? UpsertOutcome.UPDATED : UpsertOutcome.VETOED;
+    }
+  }
+
+  private boolean keyExistsByRecord(final InsertContext ctx, final GrpcRecord r) {
+    if (ctx.keyCols.isEmpty())
+      return false;
+    final String where = String.join(" AND ", ctx.keyCols.stream().map(k -> quoteName(k) + " = ?").toList());
+    final Object[] params = ctx.keyCols.stream().map(k -> recordValue(r, k)).toArray();
+    try (final ResultSet rs = ctx.db.query("sql", "SELECT FROM " + quoteName(ctx.opts.getTargetClass()) + " WHERE " + where, params)) {
+      return rs.hasNext();
+    }
+  }
+
+  // ---------- Core insert plumbing ----------
+
+  private static final class Counts {
+
+    long received, inserted, updated, ignored, failed;
+
+    final List<InsertError> errors = new ArrayList<>();
+
+    void add(Counts o) {
+      received += o.received;
+      inserted += o.inserted;
+      updated += o.updated;
+      ignored += o.ignored;
+      failed += o.failed;
+      errors.addAll(o.errors);
+    }
+
+    /**
+     * Counts the outcome of an upsert by key, answering whether a record matched (so nothing is to be inserted). A write a listener
+     * vetoed is counted as ignored: the row was refused on purpose, not applied and not failed (issue #9974).
+     */
+    boolean upserted(final UpsertOutcome outcome) {
+      switch (outcome) {
+      case UPDATED -> updated++;
+      case VETOED -> ignored++;
+      case NO_MATCH -> {
+        return false;
+      }
+      }
+      return true;
+    }
+
+    /** Counts a create, which a {@code BeforeRecordCreateListener} may have vetoed (issue #9974). */
+    void inserted(final boolean created) {
+      if (created)
+        inserted++;
+      else
+        ignored++;
+    }
+
+    /**
+     * For a failure that is no exception the server could have been refused with (a conflict, a missing endpoint, a
+     * contract check). One built from an exception goes through {@link ArcadeDbGrpcService#insertError} and {@link #err(InsertError)},
+     * which answer a leader refusal as {@code NOT_LEADER} with the leader's address (issue #9930).
+     */
+    void err(long rowIndex, String code, String msg, String field) {
+      failed++;
+      errors.add(InsertError.newBuilder().setRowIndex(rowIndex).setCode(code).setMessage(msg).setField(field).build());
+    }
+
+    void err(final InsertError error) {
+      failed++;
+      errors.add(error);
+    }
+  }
+
+  /**
+   * Runs on whichever thread the caller hands it: {@code bulkInsert}'s own, a transaction's dedicated executor,
+   * or the {@code insertStream} / {@code insertBidirectional} stream executors. The upsert and ignore lookups
+   * inside are real SQL, so the protocol tag is set HERE, around the work, rather than on the RPC's entry thread:
+   * the streaming RPCs do their work from observer callbacks that hop threads, and a tag set in {@code onNext}
+   * never reached the thread the lookup ran on, which metered every conflict probe as {@code internal}
+   * (issue #7407). Left alone when the caller already tagged the thread, so {@code bulkInsert}'s outer
+   * set/clear pair still owns it.
+   */
+  private Counts insertRows(InsertContext ctx, Iterator<GrpcRecord> it) {
+    final boolean tagHere = !GRPC_PROTOCOL.equals(ProtocolContext.get());
+    if (tagHere)
+      ProtocolContext.set(GRPC_PROTOCOL);
+    try {
+      return insertRowsTagged(ctx, it);
+    } finally {
+      if (tagHere)
+        ProtocolContext.clear();
+    }
+  }
+
+  /**
+   * Inserts the rows of one chunk. Deliberately contains no {@code commit()} and no {@code begin()}: inside a
+   * client-managed transaction the client owns the lifecycle, and outside one the caller wraps.
+   * <p>
+   * Issue #8134 depends on that. This runs under {@link #submitToActiveTransaction}, which reports to the
+   * caller "your transaction published a commit under this call" by comparing the transaction's commit counter
+   * across the task. Adding a commit here would start setting that signal on every streamed chunk, telling a
+   * client's retry loop not to replay blocks that are perfectly replayable. If a commit ever does belong here,
+   * read {@link GrpcSessionPartialCommitInterceptor} first and give the change a test of its own.
+   */
+  private Counts insertRowsTagged(InsertContext ctx, Iterator<GrpcRecord> it) {
+
+    Counts c = new Counts();
+
+    int inBatch = 0;
+
+    Schema schema = ctx.db.getSchema();
+    DocumentType dt = schema.getType(ctx.opts.getTargetClass());
+    final boolean isVertex = dt instanceof VertexType;
+    final boolean isEdge = dt instanceof EdgeType;
+
+    // Tell callers their out/in update columns are being ignored, rather than dropping them silently.
+    if (isEdge && !ctx.warnedEdgeEndpointUpdateCols && (ctx.updateCols.contains("out") || ctx.updateCols.contains("in"))) {
+      ctx.warnedEdgeEndpointUpdateCols = true;
+      LogManager.instance().log(this, Level.WARNING,
+          "InsertStream upsert on edge type '%s': 'out'/'in' in update_columns_on_conflict are ignored (edge endpoints cannot be re-pointed via upsert)",
+          ctx.opts.getTargetClass());
+    }
+
+    // Reject blank key columns with a clear client-visible error instead of letting the per-row
+    // identifier quoting throw a generic DB_ERROR for every record.
+    for (final String kc : ctx.keyCols)
+      if (kc == null || kc.isBlank()) {
+        c.err(-1, "INVALID_KEY_COLUMN", "key_columns must not contain empty names", "");
+        return c;
+      }
+
+    // The entry of the stream the rows come from (issue #9875), bound by the stream on this thread
+    final RunningQuery runningQuery = RunningQuery.current();
+
+    while (it.hasNext()) {
+
+      // Before each row: a terminated load stops here, and the stream retracts what its mode can
+      if (runningQuery != null)
+        runningQuery.checkNotTerminated("the insert");
+
+      GrpcRecord r = it.next();
+
+      c.received++;
+      ctx.received++;
+
+      try {
+        if (ctx.opts.getValidateOnly())
+          continue;
+
+        final ConflictMode mode = ctx.opts.getConflictMode();
+
+        if (isVertex) {
+          if (mode == ConflictMode.CONFLICT_UPDATE && c.upserted(tryUpsertByRecord(ctx, r, false))) {
+            // matched: counted as updated, or as ignored when a listener vetoed the update
+          } else if (mode == ConflictMode.CONFLICT_IGNORE && keyExistsByRecord(ctx, r)) {
+            c.ignored++;
+          } else {
+            final MutableVertex v = ctx.db.newVertex(ctx.opts.getTargetClass());
+            applyGrpcRecord(v, r);
+            c.inserted(v.saveReportingVeto());
+          }
+        } else if (isEdge) {
+          // Edges must honor conflict_mode / key_columns like documents and vertices. newEdge()
+          // persists and links the edge immediately, so the upsert/ignore check has to run before the
+          // edge is created, otherwise a match would leave a dangling edge.
+          if (mode == ConflictMode.CONFLICT_UPDATE && c.upserted(tryUpsertByRecord(ctx, r, true))) {
+            // matched: counted as updated, or as ignored when a listener vetoed the update
+          } else if (mode == ConflictMode.CONFLICT_IGNORE && keyExistsByRecord(ctx, r)) {
+            c.ignored++;
+          } else {
+            final String outRid = getStringProp(r, "out");
+            final String inRid = getStringProp(r, "in");
+
+            if (outRid == null || inRid == null) {
+
+              c.failed++;
+
+              c.errors.add(InsertError.newBuilder().setRowIndex(c.received - 1).setCode("MISSING_ENDPOINTS")
+                  .setMessage("Edge requires 'out' and 'in'").build());
+            } else {
+              final var outV = ctx.db.lookupByRID(new RID(outRid), false).asVertex(false);
+
+              // Create edge from the OUT vertex. The `in` RID is stored in the edge record; use DatabaseRID so edge.getIn() resolves across threads.
+              // The properties go INTO the creation, so one a unique index refuses refuses the create and a listener's veto is the answer
+              // to the whole edge: created and then updated, a refusal arrived at the update with the edge already wired (issue #10085)
+              c.inserted(((DatabaseInternal) ctx.db).getGraphEngine()
+                  .newEdgeReportingVeto(outV, ctx.opts.getTargetClass(), ctx.db.newRID(inRid), edgeProperties(r)) != null);
+            }
+          }
+        } else {
+          if (mode == ConflictMode.CONFLICT_UPDATE && c.upserted(tryUpsertByRecord(ctx, r, false))) {
+            // matched: counted as updated, or as ignored when a listener vetoed the update
+          } else if (mode == ConflictMode.CONFLICT_IGNORE && keyExistsByRecord(ctx, r)) {
+            c.ignored++;
+          } else {
+            final MutableDocument d = ctx.db.newDocument(ctx.opts.getTargetClass());
+            applyGrpcRecord(d, r);
+            c.inserted(d.saveReportingVeto());
+          }
+        }
+
+      } catch (DuplicatedKeyException dup) {
+        switch (ctx.opts.getConflictMode()) {
+          case CONFLICT_IGNORE -> c.ignored++;
+          case CONFLICT_ABORT, UNRECOGNIZED -> c.err(c.received - 1, "CONFLICT", insertErrorMessage(dup), "");
+          // A concurrent stream inserted this key after our check; the unique index proves it exists
+          // now, so retry as an update instead of losing the row. Not exercised by
+          // Issue4656InsertStreamConflictUpdateIT: the race needs two concurrent streams hitting the
+          // same new key, which is not deterministically reproducible single-threaded.
+          case CONFLICT_UPDATE -> {
+            try {
+              if (!c.upserted(tryUpsertByRecord(ctx, r, isEdge)))
+                // The match vanished between the conflict and the retry (transient MVCC window): report
+                // it as a retriable CONFLICT rather than guessing.
+                c.err(c.received - 1, "CONFLICT", insertErrorMessage(dup), "");
+            } catch (DuplicatedKeyException retryDup) {
+              // A third writer can race the retry too: still a retriable conflict.
+              c.err(c.received - 1, "CONFLICT", insertErrorMessage(retryDup), "");
+            } catch (Exception retryEx) {
+              // Anything else (IO error, etc.) is a real failure - do not mask it as a CONFLICT.
+              c.err(insertError(c.received - 1, "DB_ERROR", retryEx));
+            }
+          }
+          case CONFLICT_ERROR -> c.err(c.received - 1, "CONFLICT", insertErrorMessage(dup), "");
+        }
+      } catch (QueryTerminatedException e) {
+        // Not a failure of the row: the end of the load
+        throw e;
+      } catch (Exception e) {
+        c.err(insertError(c.received - 1, "DB_ERROR", e));
+      }
+
+      inBatch++;
+      if (ctx.opts.getTransactionMode() == TransactionMode.PER_BATCH && inBatch >= serverBatchSize(ctx)) {
+        ctx.flushCommit(false);
+        inBatch = 0;
+      } else if (ctx.opts.getTransactionMode() == TransactionMode.PER_ROW) {
+        ctx.flushCommit(false);
+        inBatch = 0;
+      }
+    }
+    return c;
+  }
+
+  private String getStringProp(GrpcRecord r, String key) {
+    if (r == null || key == null || key.isEmpty())
+      return null;
+    GrpcValue v = r.getPropertiesMap().get(key);
+    if (v == null)
+      return null;
+    if (v.getKindCase() == GrpcValue.KindCase.STRING_VALUE)
+      return v.getStringValue();
+    return String.valueOf(fromGrpcValue(v));
+  }
+
+  private int serverBatchSize(InsertContext ctx) {
+    return ctx.opts.getServerBatchSize() == 0 ? 1000 : ctx.opts.getServerBatchSize();
+  }
+
+  private void applyGrpcRecord(MutableDocument doc, GrpcRecord r) {
+    r.getPropertiesMap().forEach((k, grpcVal) -> {
+      // Skip system fields
+      if (k.startsWith("@"))
+        return;
+      Object javaVal = fromGrpcValue(grpcVal);
+      if (LogManager.instance().isLoggable(this, Level.FINE))
+        LogManager.instance().log(this, Level.FINE, "APPLY-DOC %s <= %s -> %s", k, summarizeGrpc(grpcVal),
+            summarizeJava(javaVal));
+      doc.set(k, javaVal);
+    });
+  }
+
+  private void applyGrpcRecord(MutableVertex vertex, GrpcRecord r) {
+    r.getPropertiesMap().forEach((k, grpcVal) -> {
+      // Skip system fields
+      if (k.startsWith("@"))
+        return;
+      Object javaVal = fromGrpcValue(grpcVal);
+      if (LogManager.instance().isLoggable(this, Level.FINE))
+        LogManager.instance()
+            .log(this, Level.FINE, "APPLY-VERTEX %s <= %s -> %s", k, summarizeGrpc(grpcVal), summarizeJava(javaVal));
+      vertex.set(k, javaVal);
+    });
+  }
+
+  /** The properties of an edge row, as the name/value pairs {@code newEdge()} takes, system fields left out. */
+  private Object[] edgeProperties(final GrpcRecord r) {
+    final Map<String, GrpcValue> properties = r.getPropertiesMap();
+    // Filled by index, once per edge row of a bulk insert: trimmed only when a system field was skipped
+    final Object[] pairs = new Object[properties.size() * 2];
+    int used = 0;
+    for (final Map.Entry<String, GrpcValue> entry : properties.entrySet()) {
+      // Skip system fields
+      if (entry.getKey().startsWith("@"))
+        continue;
+      final Object javaVal = fromGrpcValue(entry.getValue());
+      if (LogManager.instance().isLoggable(this, Level.FINE))
+        LogManager.instance().log(this, Level.FINE, "APPLY-EDGE %s <= %s -> %s", entry.getKey(), summarizeGrpc(entry.getValue()),
+            summarizeJava(javaVal));
+      pairs[used++] = entry.getKey();
+      pairs[used++] = javaVal;
+    }
+    return used == pairs.length ? pairs : Arrays.copyOf(pairs, used);
+  }
+
+  private Object fromGrpcValue(GrpcValue v) {
+    if (v == null)
+      return dbgDec("fromGrpcValue", v, null, null);
+    switch (v.getKindCase()) {
+      case BOOL_VALUE:
+        return dbgDec("fromGrpcValue", v, v.getBoolValue(), null);
+      case INT32_VALUE:
+        return dbgDec("fromGrpcValue", v, v.getInt32Value(), null);
+      case INT64_VALUE:
+        return dbgDec("fromGrpcValue", v, v.getInt64Value(), null);
+      case FLOAT_VALUE:
+        return dbgDec("fromGrpcValue", v, v.getFloatValue(), null);
+      case DOUBLE_VALUE:
+        return dbgDec("fromGrpcValue", v, v.getDoubleValue(), null);
+      case STRING_VALUE:
+        // Issue #9969: a zoned datetime or a time of day travels as text tagged with its logical type
+        return dbgDec("fromGrpcValue", v, GrpcTemporalCodec.decodeString(v.getStringValue(), v.getLogicalType()), null);
+      case BYTES_VALUE:
+        return dbgDec("fromGrpcValue", v, v.getBytesValue().toByteArray(), null);
+      case TIMESTAMP_VALUE: {
+        // Issue #4149: keep nanosecond precision through parameter binding so DATETIME_MICROS /
+        // DATETIME_NANOS columns receive the precision the proto Timestamp natively carries.
+        final Timestamp ts = v.getTimestampValue();
+        return dbgDec("fromGrpcValue", v, Instant.ofEpochSecond(ts.getSeconds(), ts.getNanos()), null);
+      }
+      case LINK_VALUE:
+        return dbgDec("fromGrpcValue", v, new RID(v.getLinkValue().getRid()), null);
+
+      case DECIMAL_VALUE: {
+        var d = v.getDecimalValue();
+        return dbgDec("fromGrpcValue", v, GrpcTypeConverter.toBigDecimal(d), null);
+      }
+
+      case LIST_VALUE: {
+        var out = new ArrayList<>();
+        for (GrpcValue e : v.getListValue().getValuesList())
+          out.add(fromGrpcValue(e));
+        return dbgDec("fromGrpcValue", v, out, null);
+      }
+
+      case MAP_VALUE: {
+        var out = new LinkedHashMap<String, Object>();
+        v.getMapValue().getEntriesMap().forEach((k, vv) -> out.put(k, fromGrpcValue(vv)));
+        return dbgDec("fromGrpcValue", v, out, null);
+      }
+
+      case EMBEDDED_VALUE: {
+        var out = new LinkedHashMap<String, Object>();
+        v.getEmbeddedValue().getFieldsMap().forEach((k, vv) -> out.put(k, fromGrpcValue(vv)));
+        return dbgDec("fromGrpcValue", v, out, null);
+      }
+
+      case KIND_NOT_SET:
+        return dbgDec("fromGrpcValue", v, null, null);
+    }
+    return dbgDec("fromGrpcValue", v, null, null);
+  }
+
+  private GrpcValue toGrpcValue(Object o) {
+
+    return toGrpcValue(o, null);
+  }
+
+  private GrpcValue toGrpcValue(Object o, ProjectionConfig pc) {
+
+    // This method runs per value on the read hot path (recursively for collections/maps), so all
+    // FINE logging is guarded to avoid building the delegated varargs array at the default log level.
+    final boolean debug = LogManager.instance().isLoggable(this, Level.FINE);
+
+    if (debug)
+      LogManager.instance().log(this, Level.FINE, "toGrpcValue(): Converting\n   value = %s\n   class = %s", summarizeJava(o),
+          o == null ? "null" : o.getClass().getName());
+
+    if (o instanceof JsonElement je) {
+      return gsonToGrpc(je);
+    }
+
+    GrpcValue.Builder b = GrpcValue.newBuilder();
+
+    if (o == null)
+      return dbgEnc("toGrpcValue", o, b.build(), null);
+
+    if (o instanceof Boolean v)
+      return dbgEnc("toGrpcValue", o, b.setBoolValue(v).build(), null);
+    if (o instanceof Integer v)
+      return dbgEnc("toGrpcValue", o, b.setInt32Value(v).build(), null);
+    if (o instanceof Short v)
+      return dbgEnc("toGrpcValue", o, b.setInt32Value(v).build(), null);
+    if (o instanceof Byte v)
+      return dbgEnc("toGrpcValue", o, b.setInt32Value(v).build(), null);
+    if (o instanceof Long v)
+      return dbgEnc("toGrpcValue", o, b.setInt64Value(v).build(), null);
+    if (o instanceof Float v)
+      return dbgEnc("toGrpcValue", o, b.setFloatValue(v).build(), null);
+    if (o instanceof Double v)
+      return dbgEnc("toGrpcValue", o, b.setDoubleValue(v).build(), null);
+    if (o instanceof CharSequence v)
+      return dbgEnc("toGrpcValue", o, b.setStringValue(v.toString()).build(), null);
+    if (o instanceof byte[] v)
+      return dbgEnc("toGrpcValue", o, b.setBytesValue(ByteString.copyFrom(v)).build(), null);
+
+    // Issue #9969: the encoder GrpcTypeConverter and the client's ProtoUtils share, so a ZonedDateTime keeps its zone and an
+    // OffsetTime/LocalTime arrives typed instead of as an untyped string.
+    final GrpcValue temporal = GrpcTemporalCodec.encode(o);
+    if (temporal != null)
+      return dbgEnc("toGrpcValue", o, temporal, null);
+
+    if (o instanceof RID rid) {
+      return dbgEnc("toGrpcValue", o,
+          GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(rid.toString()).build()).setLogicalType(
+              "rid").build(),
+          null);
+    }
+
+    if (o instanceof BigDecimal v) {
+      return dbgEnc("toGrpcValue", o,
+          GrpcValue.newBuilder().setDecimalValue(GrpcTypeConverter.toGrpcDecimal(v)).setLogicalType("decimal").build(),
+          null);
+    }
+
+    if (o instanceof Document edoc && edoc.getIdentity() == null) {
+      GrpcEmbedded.Builder eb = GrpcEmbedded.newBuilder();
+      if (edoc.getType() != null)
+        eb.setType(edoc.getTypeName());
+      for (String k : edoc.getPropertyNames()) {
+        eb.putFields(k, toGrpcValue(edoc.get(k), pc));
+      }
+      return dbgEnc("toGrpcValue", o, GrpcValue.newBuilder().setEmbeddedValue(eb.build()).build(), null);
+    }
+
+    // ===== PROJECTION-AWARE Document handling =====
+    if (o instanceof Document doc) {
+
+      final boolean inProjection = pc != null && pc.include;
+
+      if (!inProjection) {
+        // Not a projection row: send as LINK if possible, else fall back
+        if (doc.getIdentity() != null && doc.getIdentity().isValid()) {
+          if (debug)
+            LogManager.instance()
+                .log(this, Level.FINE, "GRPC-ENC [toGrpcValue] DOC-NON-PROJECTION -> LINK rid=%s", doc.getIdentity());
+          return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build())
+              .setLogicalType("rid").build();
+        }
+        // No identity → treat as EMBEDDED-like MAP
+        if (debug)
+          LogManager.instance().log(this, Level.FINE, "GRPC-ENC [toGrpcValue] DOC-NON-PROJECTION (no rid) -> MAP");
+        GrpcMap.Builder mb = GrpcMap.newBuilder();
+        if (doc.getType() != null)
+          mb.putEntries("@type", GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build());
+        for (String k : doc.getPropertyNames()) {
+          mb.putEntries(k, toGrpcValue(doc.get(k), pc));
+        }
+        return GrpcValue.newBuilder().setMapValue(mb.build()).build();
+      }
+
+      // In a PROJECTION row: obey encoding mode
+      ProjectionEncoding enc = pc.enc;
+
+      // 3.1 LINK mode
+      if (enc == ProjectionEncoding.PROJECTION_AS_LINK) {
+        if (doc.getIdentity() != null && doc.getIdentity().isValid()) {
+          if (debug)
+            LogManager.instance().log(this, Level.FINE, "GRPC-ENC [toGrpcValue] PROJECTION -> LINK rid=%s",
+                doc.getIdentity());
+          return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build())
+              .setLogicalType("rid").build();
+        }
+        // No rid: fall back to MAP
+        if (debug)
+          LogManager.instance().log(this, Level.FINE, "GRPC-ENC [toGrpcValue] PROJECTION LINK fallback -> MAP (no rid)");
+        enc = ProjectionEncoding.PROJECTION_AS_MAP;
+      }
+
+      // 3.2 MAP mode
+      if (enc == ProjectionEncoding.PROJECTION_AS_MAP) {
+        if (debug)
+          LogManager.instance().log(this, Level.FINE, "GRPC-ENC [toGrpcValue] PROJECTION -> MAP rid=%s type=%s",
+              doc.getIdentity() != null ? doc.getIdentity() : "null", doc.getType() != null ? doc.getTypeName() :
+                  "null");
+        GrpcMap.Builder mb = GrpcMap.newBuilder();
+
+        // meta
+        if (doc.getIdentity() != null && doc.getIdentity().isValid()) {
+          GrpcValue ridVal =
+              GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build())
+                  .setLogicalType("rid").build();
+          // soft limit accounting (precise, using serialized sizes)
+          if (!pc.wouldExceed(GrpcTypeConverter.bytesOf("@rid") + ridVal.getSerializedSize())) {
+            mb.putEntries("@rid", ridVal);
+          } else {
+            pc.truncated = true;
+          }
+        }
+        if (doc.getType() != null) {
+          GrpcValue typeVal = GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build();
+          if (!pc.wouldExceed(GrpcTypeConverter.bytesOf("@type") + typeVal.getSerializedSize())) {
+            mb.putEntries("@type", typeVal);
+          } else {
+            pc.truncated = true;
+          }
+        }
+
+        for (String k : doc.getPropertyNames()) {
+          GrpcValue child = toGrpcValue(doc.get(k), pc); // recurse with config
+          int add = GrpcTypeConverter.bytesOf(k) + child.getSerializedSize();
+          if (pc.wouldExceed(add)) {
+            if (debug)
+              LogManager.instance()
+                  .log(this, Level.FINE, """
+                          GRPC-ENC [toGrpcValue] PROJECTION MAP soft-limit hit; skipping '%s' \
+                          (limit=%s, used~%s)""",
+                      k,
+                      pc.softLimitBytes, pc.used.get());
+            pc.truncated = true;
+            break;
+          }
+          mb.putEntries(k, child);
+        }
+
+        return GrpcValue.newBuilder().setMapValue(mb.build()).build();
+      }
+
+      // 3.3 JSON mode
+      if (enc == ProjectionEncoding.PROJECTION_AS_JSON) {
+        if (debug)
+          LogManager.instance().log(this, Level.FINE, "GRPC-ENC [toGrpcValue] PROJECTION -> JSON rid=%s type=%s",
+              doc.getIdentity() != null ? doc.getIdentity() : "null", doc.getType() != null ? doc.getTypeName() :
+                  "null");
+
+        try {
+
+          // Let ArcadeDB serialize the document/result properly
+
+          boolean hasEmptyCollection = false;
+          for (String k : doc.getPropertyNames()) {
+            Object v = doc.get(k);
+            if (v instanceof Collection<?> c && c.isEmpty()) {
+              hasEmptyCollection = true;
+              break;
+            }
+          }
+
+          var json = (hasEmptyCollection ? SAFE : FAST).serializeDocument(doc);
+
+          byte[] jsonBytes = json.toString().getBytes(StandardCharsets.UTF_8);
+
+          // Soft limit handling: against what is LEFT of the request's budget, as the MAP encoding counts it. Each record checked
+          // against the whole budget let a list of them, each under the limit, add up to many times it (issue #11048)
+          if (pc.softLimitBytes > 0 && pc.used.get() + jsonBytes.length > pc.softLimitBytes) {
+            pc.truncated = true;
+            if (debug)
+              LogManager.instance().log(this, Level.FINE, """
+                      GRPC-ENC [toGrpcValue] PROJECTION JSON soft-limit hit; \
+                      size=%s limit=%s""",
+                  jsonBytes.length,
+                  pc.softLimitBytes);
+            // Prefer a RID fallback if we have one
+            if (doc.getIdentity() != null && doc.getIdentity().isValid()) {
+              return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build())
+                  .setLogicalType("rid").build();
+            } else {
+              jsonBytes = "{\"__truncated\":true}".getBytes(StandardCharsets.UTF_8);
+            }
+          } else {
+            pc.used.addAndGet(jsonBytes.length);
+          }
+
+          return GrpcValue.newBuilder().setBytesValue(ByteString.copyFrom(jsonBytes)).setLogicalType("json")
+              .build();
+        } catch (Throwable t) {
+          // Safe fallback: send as MAP (typed GrpcValue tree)
+          LogManager.instance().log(this, Level.WARNING,
+              "GRPC-ENC [toGrpcValue] PROJECTION_AS_JSON failed for rid=%s type=%s, falling back to MAP; err=%s",
+              doc.getIdentity() != null ? doc.getIdentity() : "null", doc.getType() != null ? doc.getTypeName() :
+                  "null",
+              t.toString());
+
+          GrpcMap.Builder mb = GrpcMap.newBuilder();
+
+          if (doc.getIdentity() != null && doc.getIdentity().isValid()) {
+            mb.putEntries("@rid", GrpcValue.newBuilder()
+                .setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build()).setLogicalType("rid"
+                ).build());
+          }
+          if (doc.getType() != null) {
+            mb.putEntries("@type", GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build());
+          }
+          for (String k : doc.getPropertyNames()) {
+            mb.putEntries(k, toGrpcValue(doc.get(k), pc));
+          }
+
+          return GrpcValue.newBuilder().setMapValue(mb.build()).build();
+        }
+      }
+
+      // Shouldn't get here, but fall back
+      if (debug)
+        LogManager.instance()
+            .log(this, Level.FINE, "GRPC-ENC [toGrpcValue] PROJECTION unknown encoding %s; falling back to LINK/STRING",
+                enc.name());
+      if (doc.getIdentity() != null && doc.getIdentity().isValid()) {
+        return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build())
+            .setLogicalType("rid").build();
+      }
+
+      // else small MAP fallback
+      GrpcMap.Builder mb = GrpcMap.newBuilder();
+      for (String k : doc.getPropertyNames())
+        mb.putEntries(k, toGrpcValue(doc.get(k), pc));
+      return GrpcValue.newBuilder().setMapValue(mb.build()).build();
+    }
+
+    // a path as its {_type, nodes, relationships, length} map rather than its toString() (issue #9913)
+    if (o instanceof TraversalPath path)
+      return toGrpcValue(path.toMap(), pc);
+
+    // Issue #11048: every container arm below recurses WITH the request's projection config, as the document arms above do. A
+    // record reached through a list, a map or an array (SELECT both('E') AS n) is a projected value like a top-level one: without
+    // the config it was sent as a bare link where HTTP answers the record, and soft_limit_bytes never saw its bytes
+    if (o instanceof Map<?, ?> m) {
+      GrpcMap.Builder mb = GrpcMap.newBuilder();
+      for (var e : m.entrySet()) {
+        mb.putEntries(String.valueOf(e.getKey()), toGrpcValue(e.getValue(), pc));
+      }
+      return dbgEnc("toGrpcValue", o, GrpcValue.newBuilder().setMapValue(mb.build()).build(), null);
+    }
+
+    if (o instanceof Collection<?> c) {
+      GrpcList.Builder lb = GrpcList.newBuilder();
+      for (Object e : c)
+        lb.addValues(toGrpcValue(e, pc));
+      return dbgEnc("toGrpcValue", o, GrpcValue.newBuilder().setListValue(lb.build()).build(), null);
+    }
+
+    if (o.getClass().isArray()) {
+      int len = java.lang.reflect.Array.getLength(o);
+      GrpcList.Builder lb = GrpcList.newBuilder();
+      for (int i = 0; i < len; i++) {
+        lb.addValues(toGrpcValue(java.lang.reflect.Array.get(o, i), pc));
+      }
+      return dbgEnc("toGrpcValue", o, GrpcValue.newBuilder().setListValue(lb.build()).build(), null);
+    }
+
+    // RID/Identifiable string fallback
+    if (o instanceof Identifiable id)
+      return dbgEnc("toGrpcValue", o, GrpcValue.newBuilder()
+          .setLinkValue(GrpcLink.newBuilder().setRid(id.getIdentity().toString()).build()).setLogicalType("rid").build(), null);
+
+    // Support ArcadeDB Result/ResultInternal as structural MAP
+    if (o instanceof Result res) {
+      GrpcMap.Builder mb = GrpcMap.newBuilder();
+      if (res.isElement()) {
+        final Document element = res.toElement();
+        // A result that is just a record (a sub-query row) is that record, encoded as the request asks for records
+        if (res.getPropertyNames().equals(element.getPropertyNames()))
+          return toGrpcValue(element, pc);
+        // A row with columns of its own besides the record (SELECT *, name AS alias; a Cypher RETURN n row): its columns, with the
+        // record's @rid and @type, as the HTTP serializer sends it
+        if (element.getIdentity() != null && element.getIdentity().isValid())
+          mb.putEntries(Property.RID_PROPERTY, GrpcValue.newBuilder()
+              .setLinkValue(GrpcLink.newBuilder().setRid(element.getIdentity().toString()).build()).setLogicalType("rid").build());
+        if (element.getType() != null)
+          mb.putEntries(Property.TYPE_PROPERTY, GrpcValue.newBuilder().setStringValue(element.getTypeName()).build());
+      }
+      try {
+        for (String k : res.getPropertyNames()) {
+          mb.putEntries(k, toGrpcValue(res.getProperty(k), pc));
+        }
+      } catch (Throwable ignore) {
+      }
+
+      return dbgEnc("toGrpcValue", o, GrpcValue.newBuilder().setMapValue(mb.build()).build(), null);
+    }
+
+    // Issue #11044: out(), in(), outE(), inE() and the other graph functions return a lazy Iterable that is not a Collection, and a
+    // nested result set is an Iterator. Both are lists on the wire, as the HTTP serializer sends them: they used to fall to the
+    // String.valueOf() below and reach the client as "com.arcadedb.graph.GraphEngine$10@63e44da5"
+    if (o instanceof Iterable<?> it)
+      return dbgEnc("toGrpcValue", o, toGrpcList(it.iterator(), pc), null);
+    if (o instanceof Iterator<?> it)
+      return dbgEnc("toGrpcValue", o, toGrpcList(it, pc), null);
+
+    // Fallback
+    if (debug)
+      LogManager.instance()
+          .log(this, Level.FINE, "GRPC-ENC [toGrpcValue] FALLBACK-TO-STRING for class=%s value=%s",
+              o.getClass().getName(),
+              summarizeJava(o));
+
+    return dbgEnc("toGrpcValue", o, GrpcValue.newBuilder().setStringValue(String.valueOf(o)).build(), null);
+  }
+
+  private GrpcValue toGrpcList(final Iterator<?> iterator, final ProjectionConfig pc) {
+    final GrpcList.Builder lb = GrpcList.newBuilder();
+    while (iterator.hasNext())
+      lb.addValues(toGrpcValue(iterator.next(), pc));
+    return GrpcValue.newBuilder().setListValue(lb.build()).build();
+  }
+
+  private InsertOptions defaults(InsertOptions in) {
+    InsertOptions.Builder b = in.toBuilder();
+    if (in.getServerBatchSize() == 0)
+      b.setServerBatchSize(1000);
+    if (in.getTransactionMode() == TransactionMode.UNRECOGNIZED)
+      b.setTransactionMode(TransactionMode.PER_BATCH);
+    return b.build();
+  }
+
+  private static <T> T require(T v, String msg) {
+    if (v == null)
+      throw Status.FAILED_PRECONDITION.withDescription(msg).asRuntimeException();
+    return v;
+  }
+
+  private static Timestamp ts(long ms) {
+    return Timestamp.newBuilder().setSeconds(ms / 1000).setNanos((int) ((ms % 1000) * 1_000_000)).build();
+  }
+
+  private final class InsertContext implements AutoCloseable {
+
+    protected Counts totals;
+
+    final InsertOptions opts;
+
+    final Database db;
+
+    final List<String> keyCols;
+    final List<String> updateCols;
+    final Set<String> keyColsSet;
+
+    // Mutable latch (single-stream, no concurrent access): set once after the "out/in in
+    // update_columns ignored for edges" warning fires so it is logged at most once per stream.
+    boolean warnedEdgeEndpointUpdateCols;
+    final boolean externalTransaction;
+
+    long startedAt;
+
+    final String sessionId = UUID.randomUUID().toString();
+    long received = 0;
+
+    // Issue #4644: ArcadeDB transactions are bound to the calling thread via the DatabaseContext
+    // ThreadLocal. The gRPC serializing executor may run onNext (which calls db.begin()) and
+    // onCompleted (which calls db.commit()) on different pool threads, so the transaction begun on
+    // one callback thread must be explicitly re-bound onto whichever thread runs the next callback,
+    // otherwise the deferred commit fails with "Transaction not begun". We capture the active
+    // transaction and its security user here and re-apply them in bindToCurrentThread().
+    private com.arcadedb.database.TransactionContext tx;
+    private SecurityDatabaseUser                     txUser;
+
+    InsertContext(InsertOptions opts) {
+
+      this.opts = opts;
+
+      this.db = getDatabase(opts.getDatabase(), opts.getCredentials());
+
+      this.keyCols = opts.getKeyColumnsList();
+      this.keyColsSet = Set.copyOf(this.keyCols);
+
+      this.updateCols = opts.getUpdateColumnsOnConflictList();
+      this.externalTransaction = false;
+
+      if (!opts.getValidateOnly()) {
+        if (opts.getTransactionMode() == TransactionMode.PER_STREAM || opts.getTransactionMode() == TransactionMode.PER_BATCH
+            || opts.getTransactionMode() == TransactionMode.PER_REQUEST || opts.getTransactionMode() == TransactionMode.PER_ROW) {
+          db.begin();
+        }
+      }
+
+      // Issue #4806: if anything after db.begin() throws, the caller never receives this context (it is
+      // not yet stored in ctxRef), so its mid-stream failure path cannot roll the just-begun transaction
+      // back - it would leak, bound to this pooled gRPC thread. Clean up our own transaction before
+      // propagating the failure.
+      try {
+        captureTransaction();
+      } catch (final RuntimeException e) {
+        abortTransaction();
+        throw e;
+      }
+    }
+
+    /**
+     * Constructs an InsertContext that uses the given database (typically from an external
+     * {@link TransactionContext}) instead of resolving one from the options. The caller is
+     * responsible for managing the transaction lifecycle: begin/commit/rollback are skipped.
+     */
+    InsertContext(final Database externalDb, final InsertOptions opts) {
+      this.opts = opts;
+      this.db = externalDb;
+      this.externalTransaction = true;
+      this.keyCols = opts.getKeyColumnsList();
+      this.keyColsSet = Set.copyOf(this.keyCols);
+      this.updateCols = opts.getUpdateColumnsOnConflictList();
+      // Skip db.begin() — the external transaction is already active on the executor thread.
+      // Skip captureTransaction() — the external TransactionContext manages its own lifecycle.
+    }
+
+    /**
+     * Issue #4644: re-bind the transaction begun on a previous callback thread onto the thread that
+     * is about to run the current callback. gRPC serializes a call's StreamObserver callbacks but
+     * does not pin them to a single thread, so begin/insert/commit can land on different pool
+     * threads. This is a no-op when the transaction is already bound to the current thread (the
+     * common no-hop case), so it never rolls back its own active transaction.
+     */
+    void bindToCurrentThread() {
+      if (tx == null)
+        return;
+
+      final DatabaseContext.DatabaseContextTL tl = DatabaseContext.INSTANCE.getContextIfExists(db.getDatabasePath());
+      if (tl != null && tl.getLastTransaction() == tx)
+        return; // already bound to this thread
+
+      final DatabaseContext.DatabaseContextTL rebound = DatabaseContext.INSTANCE.init((DatabaseInternal) db, tx);
+      rebound.setCurrentUser(txUser);
+    }
+
+    /**
+     * Issue #5041 (TX-4): detach the captured transaction from the current thread's
+     * {@link DatabaseContext} WITHOUT rolling it back, so a still-open insert-stream transaction is
+     * never left parked on a shared gRPC pool thread between callbacks. Left parked, an unrelated
+     * request that reuses the same pool thread calls {@link DatabaseContext#init(DatabaseInternal)},
+     * which rolls back whatever transaction it finds bound to the thread - silently discarding this
+     * stream's rows. {@link #bindToCurrentThread()} re-attaches the transaction on the next callback.
+     * The captured {@code tx} handle keeps the transaction (and its buffered rows) alive across the
+     * detach. No-op when there is no captured transaction or it is not bound to this thread.
+     */
+    void unbindFromCurrentThread() {
+      if (tx == null)
+        return;
+
+      final DatabaseContext.DatabaseContextTL tl = DatabaseContext.INSTANCE.getContextIfExists(db.getDatabasePath());
+      if (tl != null && tl.getLastTransaction() == tx)
+        DatabaseContext.INSTANCE.removeContext(db.getDatabasePath());
+    }
+
+    /**
+     * Issue #4644: snapshot the transaction (and its security user) currently bound to this thread so
+     * it can be re-bound on the next callback thread by {@link #bindToCurrentThread()}.
+     */
+    private void captureTransaction() {
+      final DatabaseContext.DatabaseContextTL tl = DatabaseContext.INSTANCE.getContextIfExists(db.getDatabasePath());
+      if (tl != null) {
+        tx = tl.getLastTransaction();
+        txUser = tl.getCurrentUser();
+      } else {
+        tx = null;
+        txUser = null;
+      }
+    }
+
+    /**
+     * Issue #4806: abort the in-flight transaction after a transaction-level failure. Rolls back the
+     * transaction if it is still active on the calling thread - which releases its locks and clears
+     * this thread's binding - and drops the captured handle so the (now dead) transaction is never
+     * re-bound onto a pooled gRPC thread. Idempotent and best-effort: a mid-stream commit failure has
+     * usually already terminated the transaction (isTransactionActive() == false), in which case this
+     * only clears the handle. Must be called on the thread whose context holds the transaction.
+     *
+     * @return {@code true} if an active transaction was actually rolled back (its uncommitted rows are
+     *         no longer in the database); {@code false} if there was nothing to roll back (the
+     *         transaction had already been terminated by a failed commit, so earlier batches persisted).
+     */
+    boolean abortTransaction() {
+      try {
+        if (db.isTransactionActive()) {
+          db.rollback();
+          return true;
+        }
+        return false;
+      } catch (final Exception ignore) {
+        // best-effort: the engine may have already rolled the transaction back on the failed commit
+        return false;
+      } finally {
+        tx = null;
+      }
+    }
+
+    void flushCommit(boolean end) {
+
+      if (externalTransaction)
+        return; // external transaction owns commit/rollback
+
+      if (opts.getValidateOnly()) {
+        if (end) {
+          db.rollback();
+          tx = null;
+        }
+        return;
+      }
+      switch (opts.getTransactionMode()) {
+        case PER_ROW -> {
+          db.commit();
+          if (!end) {
+            db.begin();
+            captureTransaction();
+          } else
+            tx = null;
+        }
+        case PER_REQUEST -> {
+          if (end) {
+            db.commit();
+            tx = null;
+          }
+        }
+        case PER_BATCH -> {
+          db.commit();
+          if (!end) {
+            db.begin();
+            captureTransaction();
+          } else
+            tx = null;
+        }
+        case PER_STREAM -> {
+          if (end) {
+            db.commit();
+            tx = null;
+          }
+        }
+        default -> {
+        }
+      }
+    }
+
+    InsertSummary summary(Counts c, long startedAtMs) {
+
+      long now = System.currentTimeMillis();
+
+      return InsertSummary.newBuilder().setReceived(c.received).setInserted(c.inserted).setUpdated(c.updated).setIgnored(c.ignored)
+          .setFailed(c.failed).addAllErrors(c.errors).setStartedAt(ts(startedAtMs)).setFinishedAt(ts(now)).build();
+    }
+
+    /**
+     * Issue #5041 (TX-3): roll back any still-active captured transaction. Previously this was an
+     * empty no-op, so {@link #closeQuietly()} on every error/cancel path (insertStream.onError, the
+     * cancel handler, insertBidirectional cleanup, bulkInsert try-with-resources) left the
+     * transaction begun in the ctor active and bound to a pooled gRPC thread. It is not tracked in
+     * {@code activeTransactions}, so the reaper cannot reclaim it either; the next unrelated request
+     * reusing that thread would silently join the orphaned transaction. Rebind the transaction onto
+     * this thread first (it may have been detached by {@link #unbindFromCurrentThread()} or begun on
+     * another callback thread) so the rollback releases its locks. Idempotent: after a successful
+     * {@link #flushCommit(boolean)} the transaction handle is already {@code null} and this is a
+     * no-op.
+     * <p>
+     * When a transaction WAS captured, {@link #bindToCurrentThread()} above binds it to the current
+     * thread, so the current thread's {@link DatabaseContext} entry is provably ours: drop it to
+     * release the stale per-thread state (currentUser, querySession, temporary buffers) left on the
+     * pooled gRPC thread. We deliberately do NOT remove the context on the {@code tx == null} path:
+     * {@code close()} can then be running on a different pooled callback thread (e.g. the
+     * {@code streamFailed} branch of {@code insertStream.onCompleted}), where the entry may belong to
+     * an unrelated request - the same "don't touch a foreign pooled thread's transaction" caution the
+     * surrounding code observes.
+     */
+    @Override
+    public void close() {
+      if (externalTransaction)
+        return; // external transaction owns cleanup
+      final boolean hadTransaction = tx != null;
+      try {
+        if (hadTransaction) {
+          bindToCurrentThread();
+          abortTransaction();
+        }
+      } catch (final RuntimeException ignore) {
+        // best-effort cleanup: the engine may already have terminated the transaction
+      } finally {
+        tx = null;
+        if (hadTransaction)
+          DatabaseContext.INSTANCE.removeContext(db.getDatabasePath());
+      }
+    }
+
+    void closeQuietly() {
+      try {
+        close();
+      } catch (Exception ignore) {
+      }
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  //  Vector, hybrid and full-text retrieval (issue #7306)
+  // ═══════════════════════════════════════════════════════════════════
+
+  /**
+   * kNN search over a dense {@code LSM_VECTOR} or sparse {@code LSM_SPARSE_VECTOR} index.
+   * <p>
+   * Vector search had no wire surface at all on either protocol before #7306. These three handlers close that on
+   * the gRPC side, and they close it with the <i>same</i> implementation the HTTP {@code /api/v1/vector/*} routes
+   * and the MCP search tools use - see {@link GrpcVectorSearch} - so the asymmetry the issue is about is not
+   * re-created one protocol lower down.
+   */
+  @Override
+  public void vectorSearch(final VectorSearchRequest request, final StreamObserver<VectorSearchResponse> resp) {
+    GrpcUnaryCall.respond(resp,
+        () -> readInTransaction(request.hasTransaction() ? request.getTransaction().getTransactionId() : null,
+            request.getDatabase(), request.getCredentials(), db -> GrpcVectorSearch.search(db, request)),
+        e -> toSearchStatus("VectorSearch", e));
+  }
+
+  /**
+   * Fused vector + full-text + graph-expansion search. Same sharing as {@link #vectorSearch}.
+   */
+  @Override
+  public void hybridSearch(final HybridSearchRequest request, final StreamObserver<HybridSearchResponse> resp) {
+    GrpcUnaryCall.respond(resp,
+        () -> readInTransaction(request.hasTransaction() ? request.getTransaction().getTransactionId() : null,
+            request.getDatabase(), request.getCredentials(), db -> GrpcVectorSearch.hybridSearch(db, request)),
+        e -> toSearchStatus("HybridSearch", e));
+  }
+
+  /**
+   * Full-text search over a {@code FULL_TEXT} index. Same sharing as {@link #vectorSearch}.
+   */
+  @Override
+  public void fullTextSearch(final FullTextSearchRequest request, final StreamObserver<FullTextSearchResponse> resp) {
+    GrpcUnaryCall.respond(resp,
+        () -> readInTransaction(request.hasTransaction() ? request.getTransaction().getTransactionId() : null,
+            request.getDatabase(), request.getCredentials(), db -> GrpcVectorSearch.fullTextSearch(db, request)),
+        e -> toSearchStatus("FullTextSearch", e));
+  }
+
+  // Saved selections (docs/spork/03-f1-selections-design.md): the eight RPCs share SelectionService with the HTTP
+  // /api/v1/selection/* routes and the MCP selection tools, through GrpcSelections. None joins a client transaction, like the
+  // HTTP routes: a write runs as a Cypher write-procedure call, which under HA a follower forwards to the leader itself.
+
+  @Override
+  public void saveSelection(final SaveSelectionRequest request, final StreamObserver<SelectionHandle> resp) {
+    selectionCall(resp, "SaveSelection", request.getDatabase(), request.getCredentials(), db -> GrpcSelections.save(db, request));
+  }
+
+  @Override
+  public void combineSelections(final CombineSelectionsRequest request, final StreamObserver<SelectionHandle> resp) {
+    selectionCall(resp, "CombineSelections", request.getDatabase(), request.getCredentials(),
+        db -> GrpcSelections.combine(db, request));
+  }
+
+  @Override
+  public void compareSelections(final CompareSelectionsRequest request, final StreamObserver<CompareSelectionsResponse> resp) {
+    selectionCall(resp, "CompareSelections", request.getDatabase(), request.getCredentials(),
+        db -> GrpcSelections.compare(db, request));
+  }
+
+  @Override
+  public void selectionVenn(final SelectionVennRequest request, final StreamObserver<SelectionVennResponse> resp) {
+    selectionCall(resp, "SelectionVenn", request.getDatabase(), request.getCredentials(), db -> GrpcSelections.venn(db, request));
+  }
+
+  @Override
+  public void getSelection(final GetSelectionRequest request, final StreamObserver<SelectionHandle> resp) {
+    selectionCall(resp, "GetSelection", request.getDatabase(), request.getCredentials(), db -> GrpcSelections.get(db, request));
+  }
+
+  @Override
+  public void selectionMembers(final SelectionMembersRequest request, final StreamObserver<SelectionMembersResponse> resp) {
+    selectionCall(resp, "SelectionMembers", request.getDatabase(), request.getCredentials(),
+        db -> GrpcSelections.members(db, request));
+  }
+
+  @Override
+  public void dropSelection(final DropSelectionRequest request, final StreamObserver<DropSelectionResponse> resp) {
+    selectionCall(resp, "DropSelection", request.getDatabase(), request.getCredentials(), db -> GrpcSelections.drop(db, request));
+  }
+
+  @Override
+  public void purgeSelections(final PurgeSelectionsRequest request, final StreamObserver<PurgeSelectionsResponse> resp) {
+    selectionCall(resp, "PurgeSelections", request.getDatabase(), request.getCredentials(),
+        db -> GrpcSelections.purge(db, request));
+  }
+
+  /**
+   * One selection RPC: authenticated and resolved like the search RPCs, outside any client transaction, and answered with the
+   * same status mapping, under which a refusal of the shared service (an IllegalArgumentException) is INVALID_ARGUMENT.
+   */
+  private <T> void selectionCall(final StreamObserver<T> resp, final String operation, final String databaseName,
+      final DatabaseCredentials credentials, final DatabaseRead<T> body) {
+    GrpcUnaryCall.respond(resp, () -> readInTransaction(null, databaseName, credentials, body), e -> toSearchStatus(operation, e));
+  }
+
+  /**
+   * A read body dispatched by {@link #readInTransaction}. Declared instead of {@link Function} so a body may
+   * raise a checked exception - {@code TimeSeriesGateway.latest} throws {@link java.io.IOException} - without
+   * each caller having to wrap and the mapper having to unwrap it again.
+   */
+  @FunctionalInterface
+  private interface DatabaseRead<T> {
+    T apply(Database db) throws Exception;
+  }
+
+  /**
+   * Runs a read body against the database it must actually read (issues #7326, #7370).
+   * <p>
+   * An ArcadeDB transaction is thread-bound: its uncommitted changes are visible only on the thread that owns
+   * it. So when the request names a live transaction the body runs on that transaction's own executor thread
+   * through {@link #submitToActiveTransaction}, against the transaction's own database handle - never against a
+   * handle re-resolved from the request's database name, which {@link #authorizeTransactionAccess} also refuses
+   * to trust. Without a transaction id the body runs inline on the calling gRPC worker against a freshly
+   * authorized handle, exactly as before.
+   * <p>
+   * A non-blank transaction id the server no longer knows (reaped, committed, or invented) is refused with
+   * FAILED_PRECONDITION instead of quietly falling through to a read outside the transaction the caller
+   * believes it is inside - the same contract {@code lookupByRid} and {@code updateRecord} carry. A blank id is
+   * not a supplied one and legitimately means "no external transaction".
+   * <p>
+   * Used by the three search RPCs (#7326) and by {@code TimeSeriesLatest} (#7370). {@code TimeSeriesQuery} is
+   * server-streaming and cannot hand back a single value, so it dispatches the same way inline rather than
+   * through here.
+   * <p>
+   * The {@link ProtocolContext} pair wraps the BODY rather than the RPC method, and that placement is the
+   * point: the context is a thread-local, the vector and hybrid legs execute SQL through
+   * {@code Database.query}, and {@code QueryMetricsRecorder}/{@code QueryTracer} read the protocol off
+   * whichever thread that SQL runs on. In-transaction searches run on the transaction's own executor thread,
+   * not on the calling gRPC worker, so tagging the worker would have left exactly the path #7326 added still
+   * reporting {@code protocol="internal"} (issue #7394). {@code executeCommandInternal} places it the same way
+   * and for the same reason.
+   *
+   * @param incomingTxId the request's transaction id, or null when the request carried no TransactionContext
+   * @param body         the read, which must not retain the database handle beyond the call
+   */
+  private <T> T readInTransaction(final String incomingTxId, final String databaseName,
+      final DatabaseCredentials credentials, final DatabaseRead<T> body) throws Exception {
+    final TransactionContext txCtx = resolveAuthorizedTransaction(incomingTxId, credentials);
+
+    if (isUnknownSuppliedTransaction(incomingTxId, txCtx))
+      throw unknownTransactionStatus(incomingTxId).asRuntimeException();
+
+    if (txCtx == null)
+      return asGrpcProtocol(() -> body.apply(getDatabase(databaseName, credentials)));
+
+    try {
+      return submitToActiveTransaction(txCtx, () -> asGrpcProtocol(() -> body.apply(txCtx.db))).get();
+    } catch (final ExecutionException e) {
+      // Unwrap so the caller's mapper (toSearchStatus, or GrpcErrorMapper for TimeSeriesLatest) sees the real
+      // failure - an explicit gRPC status raised by requireTransactionStillActive, or the
+      // IllegalArgumentException a shared implementation reports a crossed bound with - rather than mapping
+      // every in-transaction read fault to INTERNAL.
+      throw rethrowCauseOf(e);
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw e;
+    }
+  }
+
+  /**
+   * Runs {@code body} with the calling thread tagged as the gRPC protocol, and untags it afterwards.
+   * <p>
+   * The clear is unconditional because both threads this runs on are pooled and reused - the gRPC worker
+   * across unrelated RPCs, a transaction executor across the RPCs of its transaction - and a tag left behind
+   * would attribute the next piece of work on that thread to gRPC whatever it actually was.
+   */
+  private static <T> T asGrpcProtocol(final Callable<T> body) throws Exception {
+    ProtocolContext.set("grpc");
+    try {
+      return body.call();
+    } finally {
+      ProtocolContext.clear();
+    }
+  }
+
+  /**
+   * Rethrows the real failure a transaction executor wrapped in an {@link ExecutionException}, so the RPC's own
+   * error mapper sees the status that was actually raised instead of flattening every in-transaction fault to
+   * INTERNAL. Shared by {@link #readInTransaction} and {@code timeSeriesQuery}'s streaming dispatch, which
+   * cannot use it - a server-streaming RPC hands back no value - but needs the identical unwrapping. The two
+   * differ only in what they do with an {@link InterruptedException}, which is why that is not folded in here.
+   * <p>
+   * Declared as returning what it never returns so a caller can write {@code throw rethrowCauseOf(e)} and keep
+   * definite-assignment analysis happy without a dead {@code return} after it.
+   */
+  private static RuntimeException rethrowCauseOf(final ExecutionException e) throws Exception {
+    final Throwable cause = e.getCause();
+    if (cause instanceof final Error error)
+      throw error;
+    if (cause instanceof final Exception exception)
+      throw exception;
+    throw e;
+  }
+
+  /**
+   * Maps a search failure to the status the client receives. Every bound the shared implementation enforces is
+   * reported as an {@link IllegalArgumentException} naming the offending argument, so it must reach the client as
+   * INVALID_ARGUMENT with that message intact - a caller that crossed a documented limit has to be able to tell
+   * that from a server fault, exactly as the HTTP surface distinguishes 400 from 500.
+   * <p>
+   * Everything else goes through {@link GrpcErrorMapper#toStatusException}, the same entry point {@code mapError} and
+   * {@code graphBatchLoad} answer through (issue #10090). The classification alone is not the answer: the mapper also
+   * attaches the {@code arcadedb-exception-class} trailer the driver rebuilds the engine's own type from, names a
+   * termination as {@link QueryTerminatedException} whatever wraps it (so the driver does not retry a search somebody
+   * stopped), and carries a leader refusal's {@code FAILED_PRECONDITION} and address. {@code GrpcErrorMapper.statusCodeFor}
+   * is private for that reason: a handler that takes the code without the rest has nowhere to take it from.
+   * <p>
+   * Package-private only so the unit test can drive it without a running server.
+   */
+  StatusException toSearchStatus(final String operation, final Exception e) {
+    if (e instanceof final StatusException se)
+      return se;
+    if (e instanceof final StatusRuntimeException sre)
+      return new StatusException(sre.getStatus(), sre.getTrailers());
+    // ServerSecurityException does NOT extend java.lang.SecurityException (see GrpcErrorMapper), so it needs
+    // its own arm here; everything else - including IllegalArgumentException, which ErrorCategory's
+    // VALIDATION category already maps to INVALID_ARGUMENT - falls through to the same classification
+    // every other wire protocol uses (issue #7123) instead of collapsing to INTERNAL. Found along the cause chain:
+    // ErrorCategory reads a ServerSecurityException as a SERVER fault, so this arm is all that stands between a
+    // wrapped refusal and an INTERNAL that tells the client the server broke (issue #10158). Not for a search stopped on
+    // request, which the mapper answers CANCELLED whatever else its chain carries, as the admin service does (issue #9689)
+    final ServerSecurityException refusal =
+        ErrorCategory.of(e) != ErrorCategory.TERMINATED ? CauseChain.find(e, ServerSecurityException.class) : null;
+    if (refusal != null)
+      return Status.PERMISSION_DENIED.withDescription(operation + ": " + refusal.getMessage()).asException();
+    // THE MAPPER CONCEALS ENGINE TEXT - A SCHEMA NAME, A FILE PATH, AN INDEX - IN PRODUCTION LIKE EVERY OTHER FREE-FORM
+    // DESCRIPTION, AND LOGS IT. THE ARM ABOVE IS NOT CONCEALED: A SECURITY REFUSAL IS A SENTENCE THIS SERVER WROTE
+    // ABOUT THE REQUEST, WHICH IS WHAT MAKES IT ACTIONABLE (PR #7755 REVIEW)
+    return GrpcErrorMapper.toStatusException(e, operation, ha(), new Metadata(), concealErrors());
+  }
+
+  // Helper methods
+
+  private Database getDatabase(String databaseName, DatabaseCredentials credentials) {
+
+    // Reject path-traversal / path-bearing database names before any filesystem access, so a
+    // request-supplied name can never escape the configured databases directory.
+    validateDatabaseName(databaseName);
+
+    // Authenticate the caller and authorize access to the requested database.
+    validateCredentials(credentials, databaseName);
+
+    // Use the same approach as Postgres/Redis plugins
+    if (arcadeServer != null) {
+
+      // This is how other plugins do it - get the already-open database
+      Database db = arcadeServer.getDatabaseForClient(databaseName);
+
+      LogManager.instance().log(this, Level.FINE, "getDatabase(): db = %s isOpen = %s", db, db.isOpen());
+
+      if (db != null) {
+        // Initialize the DatabaseContext thread-local for this thread (required by ArcadeDB's
+        // transaction management). Other wire protocols (HTTP, Postgres) do this as well.
+        // Always call init() to ensure the context references the correct database instance,
+        // since gRPC reuses threads from its pool and a stale context may exist.
+        DatabaseContext.INSTANCE.init((DatabaseInternal) db);
+
+        bindPrincipalToCurrentThread(db, resolvedUsername(credentials));
+
+        return db;
+      }
+    }
+
+    // Below this line the service is running WITHOUT an ArcadeDBServer, which only a standalone or embedded use of
+    // this class does - GrpcServerPlugin, the single production construction site, always passes one. The branch
+    // above returns or throws in that case: ArcadeDBServer.getDatabaseForClient(name) opens from disk and raises
+    // DatabaseNotFoundException (NOT_FOUND, issue #10795), or DatabaseNotAvailableException when a restore holds the name or
+    // a 'close database' closed it (issue #10533), rather than returning null, so `db != null` never falls
+    // through on a real server. That is what keeps the raw DatabaseFactory.create() below outside the set of
+    // database creators the restore name reservation has to bind (issue #7441).
+
+    // Check if database is already in the pool
+    String poolKey = databaseName;
+    Database database = databasePool.get(poolKey);
+
+    if (database != null && database.isOpen()) {
+      // Return existing open database
+      return database;
+    }
+
+    // Create new database connection
+    synchronized (databasePool) {
+      // Double-check after acquiring lock
+      database = databasePool.get(poolKey);
+      if (database != null && database.isOpen()) {
+        return database;
+      }
+
+      // Create database factory for the specific database
+      // File.separator AND NOT A LITERAL '/': THIS LOCATES A WHOLE DATABASE DIRECTORY, AND EVERY OTHER PATH THE
+      // ENGINE BUILDS FOR ONE USES THE PLATFORM SEPARATOR (ISSUE #7588)
+      DatabaseFactory dbFactory = new DatabaseFactory(databasePath + File.separator + databaseName);
+
+      try {
+        // Open database - ArcadeDB requires MODE parameter
+        if (dbFactory.exists()) {
+          // Try READ_ONLY first to avoid conflicts
+          try {
+            database = dbFactory.open(ComponentFile.MODE.READ_ONLY);
+          } catch (Exception e) {
+            // If READ_ONLY fails, try READ_WRITE
+            LogManager.instance().log(this, Level.FINE, "Opening database in READ_WRITE mode: %s", databaseName);
+            database = dbFactory.open(ComponentFile.MODE.READ_WRITE);
+          }
+        } else {
+          // Create if it doesn't exist
+          database = dbFactory.create();
+        }
+
+        // Add to pool
+        databasePool.put(poolKey, database);
+        return database;
+
+      } catch (Exception e) {
+        LogManager.instance().log(this, Level.SEVERE, "Failed to open database: %s", e, databaseName);
+        throw new RuntimeException("Cannot open database: " + databaseName + " - " + e.getMessage(), e);
+      }
+    }
+  }
+
+  /**
+   * Resolves the authenticated username for the current request. Prefers the interceptor-set
+   * gRPC context (Bearer or basic auth flows) and falls back to the credentials carried by the
+   * request payload. Single source of truth for username precedence; both
+   * {@link #validateCredentials(DatabaseCredentials, String)} and {@link #getDatabase(String, DatabaseCredentials)}
+   * delegate here so the rule cannot drift between callers.
+   */
+  private String resolvedUsername(final DatabaseCredentials credentials) {
+    final String contextUser = GrpcAuthInterceptor.USER_CONTEXT_KEY.get();
+    if (contextUser != null && !contextUser.isEmpty())
+      return contextUser;
+    if (credentials != null) {
+      final String credUser = credentials.getUsername();
+      if (credUser != null && !credUser.isEmpty())
+        return credUser;
+    }
+    return null;
+  }
+
+  /**
+   * Binds the authenticated principal onto the calling thread's {@link DatabaseContext}, which must already have been
+   * initialised for {@code db}.
+   * <p>
+   * This binding carries two responsibilities:
+   * <ul>
+   *   <li><b>Authorization.</b> The engine per-user gates
+   *   ({@code LocalDatabase.checkPermissionsOnDatabase}/{@code checkPermissionsOnFile}, and the polyglot scripting
+   *   gate) are deliberate no-ops when no user is bound - the mechanism embedded and HA-apply contexts rely on. A
+   *   command-executing thread that never binds therefore runs entirely ungated
+   *   (GHSA-p29f-345w-4qwf).</li>
+   *   <li><b>HA leader-forwarding.</b> {@code forwardCommandToLeaderViaRaft} reads {@code getCurrentUserName()} to set
+   *   the {@code X-ArcadeDB-Forwarded-User} header; without it every command issued through a follower fails.</li>
+   * </ul>
+   * Mirrors {@code DatabaseAbstractHandler} (HTTP) and {@code PostgresNetworkExecutor.openDatabase()}.
+   */
+  private void bindPrincipalToCurrentThread(final Database db, final String authenticatedUser) {
+    if (authenticatedUser == null || arcadeServer == null || arcadeServer.getSecurity() == null)
+      return;
+
+    final DatabaseContext.DatabaseContextTL ctx = DatabaseContext.INSTANCE.getContextIfExists(db.getDatabasePath());
+    if (ctx == null)
+      return;
+
+    final ServerSecurityUser secUser = arcadeServer.getSecurity().getUser(authenticatedUser);
+    if (secUser != null)
+      ctx.setCurrentUser(secUser.getDatabaseUser(db));
+    else
+      // A race between credential validation and concurrent user mutation can land here. Leaving the user unset would
+      // silently disable the permission gates (and break HA leader-forwarding), so surface it.
+      LogManager.instance().log(this, Level.WARNING,
+          "gRPC request authenticated as '%s' but server security has no matching user; permission checks and HA leader-forwarding will not work for this request",
+          authenticatedUser);
+  }
+
+  /**
+   * Rejects database names that could escape the configured databases directory. A request-supplied
+   * name containing a path separator ({@code /} or {@code \}) or a parent reference ({@code ..})
+   * would otherwise be concatenated straight onto the databases path and let a caller open or create
+   * databases anywhere on the filesystem (path traversal). Mirrors the validation already used by the
+   * HTTP server handlers (e.g. {@code PostServerCommandHandler}).
+   */
+  private static void validateDatabaseName(final String databaseName) {
+    if (databaseName == null || databaseName.isBlank())
+      throw Status.INVALID_ARGUMENT.withDescription("Invalid database name: name is required").asRuntimeException();
+    // A bare "." would resolve to the databases directory itself, so it is rejected alongside the
+    // separator and parent-reference checks.
+    if (".".equals(databaseName) || databaseName.contains("/") || databaseName.contains("\\") || databaseName.contains(".."))
+      throw Status.INVALID_ARGUMENT.withDescription("Invalid database name: " + databaseName).asRuntimeException();
+  }
+
+  /**
+   * Authenticates the caller and authorizes access to the named database.
+   * <p>
+   * A resolvable username alone is NOT proof of identity. When server security is active (at least
+   * one user is configured) this enforces real authentication and per-database authorization:
+   * <ul>
+   *   <li>if the auth interceptor already verified this connection's credentials (context user set),
+   *       the resolved user is authorized for the requested database;</li>
+   *   <li>otherwise the request-payload username/password are authenticated and the requested
+   *       database authorized in a single {@link ServerSecurity#authenticate} call.</li>
+   * </ul>
+   * When no users are configured the server is intentionally open (security disabled) and only the
+   * presence of a username is required, matching the auth interceptor's {@code securityEnabled} gate.
+   */
+  private void validateCredentials(final DatabaseCredentials credentials, final String databaseName) {
+    final String authenticatedUser = resolvedUsername(credentials);
+    if (authenticatedUser == null)
+      throw Status.UNAUTHENTICATED.withDescription("Invalid credentials").asRuntimeException();
+
+    final ServerSecurity security = arcadeServer != null ? arcadeServer.getSecurity() : null;
+    if (security != null && security.getUsers() != null && !security.getUsers().isEmpty()) {
+      final String contextUser = GrpcAuthInterceptor.USER_CONTEXT_KEY.get();
+      if (contextUser != null && !contextUser.isEmpty()) {
+        // The auth interceptor already verified the password for this connection; only authorize the
+        // already-authenticated user for the specific database named in the request.
+        final ServerSecurityUser user = security.getUser(contextUser);
+        if (user == null)
+          throw Status.UNAUTHENTICATED.withDescription("User/Password not valid").asRuntimeException();
+        final Set<String> allowedDatabases = user.getAuthorizedDatabases();
+        if (!allowedDatabases.contains(SecurityManager.ANY) && !allowedDatabases.contains(databaseName))
+          throw Status.PERMISSION_DENIED.withDescription("User has not access to database '" + databaseName + "'")
+              .asRuntimeException();
+      } else {
+        // No interceptor context (request-payload credentials only): authenticate the
+        // username/password pair and authorize the requested database in one step.
+        final String password = credentials != null ? credentials.getPassword() : null;
+        if (password == null || password.isEmpty())
+          throw Status.UNAUTHENTICATED.withDescription("Authentication required").asRuntimeException();
+        try {
+          security.authenticate(authenticatedUser, password, databaseName);
+        } catch (final ServerSecurityException e) {
+          throw Status.PERMISSION_DENIED.withDescription(e.getMessage()).asRuntimeException();
+        }
+      }
+    }
+
+    LogManager.instance().log(this, Level.FINE, "validateCredentials(): resolved user '%s'", authenticatedUser);
+  }
+
+  /**
+   * Converts a Result to GrpcRecord, preserving all properties including aliases.
+   * This method works at the Result level (not Record level) to maintain alias information.
+   *
+   * @param result           the Result object from a query execution
+   * @param db               the database instance
+   * @param projectionConfig optional projection configuration
+   * @return GrpcRecord with all properties and aliases preserved
+   */
+  private GrpcRecord convertResultToGrpcRecord(Result result, Database db, ProjectionConfig projectionConfig) {
+    GrpcRecord.Builder builder = GrpcRecord.newBuilder();
+
+    // If this result wraps an element (Document/Vertex/Edge), get its metadata
+    if (result.isElement()) {
+      Document dbRecord = result.toElement();
+
+      if (dbRecord.getIdentity() != null) {
+        builder.setRid(dbRecord.getIdentity().toString());
+      }
+
+      if (dbRecord.getType() != null) {
+        builder.setType(dbRecord.getTypeName());
+      }
+    }
+
+    // HA-forwarded rows are non-element projections; recover the type from the @type property.
+    if (builder.getType().isEmpty()) {
+      final Object typeProperty = result.getProperty(Property.TYPE_PROPERTY);
+      if (typeProperty instanceof String typeName && !typeName.isEmpty())
+        builder.setType(typeName);
+    }
+
+    // Iterate over ALL properties from the Result, including aliases.
+    // Null-valued projections must be included (unset GrpcValue) so clients can always
+    // address every projected alias by key, matching the HTTP serializer's {"key": null} behavior.
+    final boolean debug = LogManager.instance().isLoggable(this, Level.FINE);
+    for (String propertyName : result.getPropertyNames()) {
+      final Object value = result.getProperty(propertyName);
+
+      if (debug)
+        LogManager.instance()
+            .log(this, Level.FINE, "convertResultToGrpcRecord(): Converting %s\n  value = %s\n  class = %s",
+                propertyName, summarizeJava(value), value == null ? "null" : value.getClass().getName());
+
+      final GrpcValue gv = projectionConfig != null ?
+          toGrpcValue(value, projectionConfig) :
+          toGrpcValue(value);
+
+      if (debug)
+        LogManager.instance()
+            .log(this, Level.FINE, "ENC-RES %s: %s -> %s", propertyName, summarizeJava(value), summarizeGrpc(gv));
+
+      builder.putProperties(propertyName, gv);
+    }
+
+    // Ensure @rid and @type are always in the properties map when there's an element
+    // This matches JsonSerializer behavior and works around client-side limitations
+    if (result.isElement()) {
+      final Document document = result.toElement();
+
+      if (!builder.getPropertiesMap().containsKey(Property.RID_PROPERTY) && document.getIdentity() != null) {
+        builder.putProperties(Property.RID_PROPERTY, toGrpcValue(document.getIdentity()));
+      }
+
+      if (!builder.getPropertiesMap().containsKey(Property.TYPE_PROPERTY) && document instanceof Document doc
+          && doc.getType() != null) {
+        builder.putProperties(Property.TYPE_PROPERTY, toGrpcValue(doc.getTypeName()));
+      }
+
+      // @cat identifies the record's Java shape (document/vertex/edge), matching what JsonSerializer sends over
+      // HTTP (issue #6404). Sending it removes the client's need to resolve the type through the remote schema -
+      // RemoteGrpcDatabase.lookupByRID() has no result to fall back to when that resolution fails or lags.
+      if (!builder.getPropertiesMap().containsKey(Property.CAT_PROPERTY))
+        builder.putProperties(Property.CAT_PROPERTY, toGrpcValue(document instanceof Vertex ? "v" : document instanceof Edge ? "e" : "d"));
+    }
+
+    // If this is an Edge and @out/@in are not already in properties, add them
+    if (result.isElement() && result.getElement().get() instanceof Edge edge) {
+      if (!builder.getPropertiesMap().containsKey("@out")) {
+        builder.putProperties("@out", toGrpcValue(edge.getOut().getIdentity()));
+      }
+      if (!builder.getPropertiesMap().containsKey("@in")) {
+        builder.putProperties("@in", toGrpcValue(edge.getIn().getIdentity()));
+      }
+    }
+
+    LogManager.instance().log(this, Level.FINE, "ENC-RES DONE rid=%s type=%s props=%s",
+        builder.getRid(), builder.getType(), builder.getPropertiesCount());
+
+    return builder.build();
+  }
+
+  // Package-private for GrpcRecordGavVertexPropertiesTest
+  GrpcRecord convertToGrpcRecord(Record dbRecord, Database db) {
+
+    GrpcRecord.Builder builder = GrpcRecord.newBuilder().setRid(dbRecord.getIdentity().toString());
+
+    if (dbRecord instanceof Document doc) {
+
+      if (doc.getType() != null)
+        builder.setType(doc.getTypeName());
+
+      if (doc.getIdentity() != null)
+        builder.setRid(doc.getIdentity().toString());
+
+      // set all properties, read off the record in ONE pass (SPORK retrieval speed, item S4): getPropertyNames() then get() per
+      // name walked the record header once per property. For a record-backed document toMap(false) answers the same names and
+      // values in the same order. Any other implementation is read name by name: a GAVVertex answers get() from the view's
+      // column store and toMap() from the live record, which disagree once a commit lands after the snapshot pin
+      final boolean debug = LogManager.instance().isLoggable(this, Level.FINE);
+      final Map<String, Object> stored;
+      if (doc instanceof BaseDocument)
+        stored = doc.toMap(false);
+      else {
+        stored = new LinkedHashMap<>();
+        for (final String name : doc.getPropertyNames())
+          stored.put(name, doc.get(name));
+      }
+      for (final Map.Entry<String, Object> entry : stored.entrySet()) {
+        final String propertyName = entry.getKey();
+        final Object value = entry.getValue();
+
+        if (value != null) {
+
+          if (debug)
+            LogManager.instance()
+                .log(this, Level.FINE, "convertToGrpcRecord(): Converting %s\n  value = %s\n  class = %s", propertyName
+                    , summarizeJava(value),
+                    value.getClass());
+
+          GrpcValue gv = toGrpcValue(value);
+
+          if (debug)
+            LogManager.instance()
+                .log(this, Level.FINE, "ENC-REC %s.%s: %s -> %s", builder.getRid(), propertyName, summarizeJava(value),
+                    summarizeGrpc(gv));
+
+          builder.putProperties(propertyName, gv);
+        }
+      }
+
+      // If this is an Edge, include @out / @in for convenience (string rid or link)
+      if (dbRecord instanceof Edge edge) {
+
+        if (!builder.getPropertiesMap().containsKey("@out")) {
+          builder.putProperties("@out", toGrpcValue(edge.getOut().getIdentity()));
+        }
+
+        if (!builder.getPropertiesMap().containsKey("@in")) {
+          builder.putProperties("@in", toGrpcValue(edge.getIn().getIdentity()));
+        }
+      }
+
+      // @cat identifies the record's Java shape (document/vertex/edge), matching what JsonSerializer sends over
+      // HTTP (issue #6404). Sending it removes the client's need to resolve the type through the remote schema -
+      // RemoteGrpcDatabase.lookupByRID() has no result to fall back to when that resolution fails or lags.
+      if (!builder.getPropertiesMap().containsKey(Property.CAT_PROPERTY))
+        builder.putProperties(Property.CAT_PROPERTY, toGrpcValue(dbRecord instanceof Vertex ? "v" : dbRecord instanceof Edge ? "e" : "d"));
+    }
+
+    LogManager.instance().log(this, Level.FINE, "ENC-REC DONE rid=%s type=%s props=%s", builder.getRid(),
+        builder.getType(),
+        builder.getPropertiesCount());
+
+    return builder.build();
+  }
+
+  private GrpcValue convertPropToGrpcValue(String propName, Result result, ProjectionConfig pc) {
+
+    final Object propValue = result.getProperty(propName);
+
+    if (LogManager.instance().isLoggable(this, Level.FINE))
+      LogManager.instance()
+          .log(this, Level.FINE, "convertPropToGrpcValue(): Converting %s\n  value = %s\n  class = %s", propName,
+              summarizeJava(propValue),
+              propValue == null ? "null" : propValue.getClass());
+
+    return toGrpcValue(propValue, pc);
+  }
+
+  private Object toJavaForProperty(final Database db, final MutableDocument parent, final DocumentType dtype,
+                                   final String propName,
+                                   final GrpcValue grpcValue) {
+
+    if (grpcValue == null)
+      return null;
+
+    // Issue #4263: a property explicitly set to null travels over the wire as a GrpcValue with no
+    // kind set. Treat it as a real null regardless of the declared schema type, otherwise the STRING
+    // branch below would store the literal string "null" (String.valueOf(null)).
+    if (grpcValue.getKindCase() == GrpcValue.KindCase.KIND_NOT_SET)
+      return null;
+
+    // Try schema
+    Property prop = null;
+    try {
+      prop = dtype != null ? dtype.getProperty(propName) : null;
+    } catch (SchemaException ignore) {
+    }
+
+    if (prop != null)
+      return convertWithSchemaType(db, parent, prop, propName, grpcValue);
+
+    // No schema → generic
+    return fromGrpcValue(grpcValue);
+  }
+
+  private Object convertWithSchemaType(Database db, MutableDocument parent, Property prop, String propName,
+                                       GrpcValue v) {
+
+    var t = prop.getType();
+
+    switch (t) {
+
+      case BOOLEAN:
+        return switch (v.getKindCase()) {
+          case BOOL_VALUE -> v.getBoolValue();
+          case STRING_VALUE -> Boolean.parseBoolean(v.getStringValue());
+          default -> null;
+        };
+
+      case BYTE:
+        return switch (v.getKindCase()) {
+          case INT32_VALUE, INT64_VALUE, DOUBLE_VALUE, FLOAT_VALUE -> ((Number) fromGrpcValue(v)).byteValue();
+          case STRING_VALUE -> Byte.parseByte(v.getStringValue());
+          default -> null;
+        };
+
+      case SHORT:
+        return switch (v.getKindCase()) {
+          case INT32_VALUE, INT64_VALUE, DOUBLE_VALUE, FLOAT_VALUE -> ((Number) fromGrpcValue(v)).shortValue();
+          case STRING_VALUE -> Short.parseShort(v.getStringValue());
+          default -> null;
+        };
+
+      case INTEGER:
+        return switch (v.getKindCase()) {
+          case INT32_VALUE -> v.getInt32Value();
+          case INT64_VALUE -> (int) v.getInt64Value();
+          case DOUBLE_VALUE -> (int) v.getDoubleValue();
+          case FLOAT_VALUE -> (int) v.getFloatValue();
+          case STRING_VALUE -> Integer.parseInt(v.getStringValue());
+          default -> null;
+        };
+
+      case LONG:
+        return switch (v.getKindCase()) {
+          case INT64_VALUE -> v.getInt64Value();
+          case INT32_VALUE -> (long) v.getInt32Value();
+          case DOUBLE_VALUE -> (long) v.getDoubleValue();
+          case FLOAT_VALUE -> (long) v.getFloatValue();
+          case STRING_VALUE -> Long.parseLong(v.getStringValue());
+          default -> null;
+        };
+
+      case FLOAT:
+        return switch (v.getKindCase()) {
+          case FLOAT_VALUE -> v.getFloatValue();
+          case DOUBLE_VALUE -> (float) v.getDoubleValue();
+          case INT32_VALUE -> (float) v.getInt32Value();
+          case INT64_VALUE -> (float) v.getInt64Value();
+          case STRING_VALUE -> Float.parseFloat(v.getStringValue());
+          default -> null;
+        };
+
+      case DOUBLE:
+        return switch (v.getKindCase()) {
+          case DOUBLE_VALUE -> v.getDoubleValue();
+          case FLOAT_VALUE -> (double) v.getFloatValue();
+          case INT32_VALUE -> (double) v.getInt32Value();
+          case INT64_VALUE -> (double) v.getInt64Value();
+          case STRING_VALUE -> Double.parseDouble(v.getStringValue());
+          default -> null;
+        };
+
+      case STRING:
+        return switch (v.getKindCase()) {
+          case STRING_VALUE -> v.getStringValue();
+          default -> String.valueOf(fromGrpcValue(v));
+        };
+
+      case DECIMAL:
+        return switch (v.getKindCase()) {
+          case DECIMAL_VALUE -> GrpcTypeConverter.toBigDecimal(v.getDecimalValue());
+          case STRING_VALUE -> new BigDecimal(v.getStringValue());
+          case DOUBLE_VALUE -> BigDecimal.valueOf(v.getDoubleValue());
+          case INT32_VALUE -> BigDecimal.valueOf(v.getInt32Value());
+          case INT64_VALUE -> BigDecimal.valueOf(v.getInt64Value());
+          default -> null;
+        };
+
+      case DATE:
+      case DATETIME:
+        // Prefer timestamp_value; else accept epoch ms in int64; else parse string (epoch ms or ISO 8601)
+        return switch (v.getKindCase()) {
+          case TIMESTAMP_VALUE -> new Date(GrpcTypeConverter.tsToMillis(v.getTimestampValue()));
+          case INT64_VALUE -> new Date(v.getInt64Value());
+          case STRING_VALUE -> {
+            final String s = v.getStringValue();
+            // Issue #9969: a ZonedDateTime travels as zoned text; its instant is exact, so it must not be re-read through the
+            // string chain, which rebases an offset onto the database's zone
+            if (GrpcTemporalCodec.ZONED_DATETIME.equalsIgnoreCase(v.getLogicalType())
+                && GrpcTemporalCodec.decodeString(s, v.getLogicalType()) instanceof ZonedDateTime zdt)
+              yield Date.from(zdt.toInstant());
+            try {
+              yield new Date(Long.parseLong(s));
+            } catch (NumberFormatException ignored) {
+              final Long millis = DateUtils.dateTimeToTimestamp(db, s, ChronoUnit.MILLIS);
+              yield millis != null ? new Date(millis) : null;
+            }
+          }
+          default -> null;
+        };
+
+      case BINARY:
+        return switch (v.getKindCase()) {
+          case BYTES_VALUE -> v.getBytesValue().toByteArray();
+          case STRING_VALUE -> v.getStringValue().getBytes(StandardCharsets.UTF_8);
+          default -> null;
+        };
+
+      case LINK:
+        return switch (v.getKindCase()) {
+          case LINK_VALUE -> new RID(v.getLinkValue().getRid());
+          case STRING_VALUE -> new RID(v.getStringValue());
+          default -> null;
+        };
+
+      case EMBEDDED: {
+
+        // Use schema ofType if present; otherwise use embedded.type from the payload
+        LogManager.instance()
+            .log(this, Level.FINE, "EMBEDDED: prop='%s', incoming kind=%s, schema ofType='%s'", propName,
+                v.getKindCase(),
+                prop.getOfType());
+
+        String embeddedTypeName =
+            v.getKindCase() == GrpcValue.KindCase.EMBEDDED_VALUE && !v.getEmbeddedValue().getType().isEmpty()
+                ? v.getEmbeddedValue().getType()
+                : prop.getOfType();
+
+        // If still unknown, try to discover from MAP payload keys
+        // (type/@type/empowerType)
+        if ((embeddedTypeName == null || embeddedTypeName.isEmpty()) && v.getKindCase() == GrpcValue.KindCase.MAP_VALUE) {
+          var entries = v.getMapValue().getEntriesMap();
+          GrpcValue tv = entries.getOrDefault("type", entries.getOrDefault("@type", entries.get("empowerType")));
+          if (tv != null && tv.getKindCase() == GrpcValue.KindCase.STRING_VALUE) {
+            embeddedTypeName = tv.getStringValue();
+            LogManager.instance()
+                .log(this, Level.FINE, "EMBEDDED: discovered embeddedTypeName='%s' from MAP payload", embeddedTypeName);
+          }
+        }
+
+        // If we still don't know the type and payload isn't EMBEDDED, fall back to Map
+        if ((embeddedTypeName == null || embeddedTypeName.isEmpty()) && v.getKindCase() != GrpcValue.KindCase.EMBEDDED_VALUE) {
+
+          LogManager.instance()
+              .log(this, Level.FINE, "EMBEDDED: fallback to Map for prop='%s' (kind=%s, embeddedTypeName='%s')",
+                  propName,
+                  v.getKindCase(),
+                  embeddedTypeName);
+          return fromGrpcValue(v);
+        }
+
+        final String source =
+            v.getKindCase() == GrpcValue.KindCase.EMBEDDED_VALUE && !v.getEmbeddedValue().getType().isEmpty()
+                ? "payload"
+                : "schema/discovered";
+        int fields = v.getKindCase() == GrpcValue.KindCase.EMBEDDED_VALUE ? v.getEmbeddedValue().getFieldsCount()
+            : v.getKindCase() == GrpcValue.KindCase.MAP_VALUE ? v.getMapValue().getEntriesCount() : 0;
+        LogManager.instance()
+            .log(this, Level.FINE, "EMBEDDED: resolved embeddedTypeName='%s' (source=%s), fields=%s",
+                embeddedTypeName, source,
+                fields);
+
+        // Build typed embedded document
+        MutableEmbeddedDocument ed = parent.newEmbeddedDocument(embeddedTypeName, propName);
+        DocumentType embeddedType = null;
+        try {
+          embeddedType = db.getSchema().getType(embeddedTypeName);
+          LogManager.instance().log(this, Level.FINE, "EMBEDDED: schema type lookup '%s' -> %s", embeddedTypeName,
+              embeddedType != null ? "FOUND" : "NOT FOUND");
+        } catch (Exception e) {
+          LogManager.instance()
+              .log(this, Level.FINE, "EMBEDDED: schema type lookup failed for '%s': %s", embeddedTypeName,
+                  e.toString());
+        }
+        final DocumentType embeddedTypeFinal = embeddedType;
+
+        // Populate from either EMBEDDED_VALUE.fields or MAP_VALUE.entries
+        switch (v.getKindCase()) {
+          case EMBEDDED_VALUE:
+            v.getEmbeddedValue().getFieldsMap().forEach((k, vv) -> {
+              LogManager.instance().log(this, Level.FINE, "EMBEDDED: field '%s' raw kind=%s", k, vv.getKindCase());
+              Object j = embeddedTypeFinal != null ? toJavaForProperty(db, ed, embeddedTypeFinal, k, vv) :
+                  fromGrpcValue(vv);
+              LogManager.instance().log(this, Level.FINE, "EMBEDDED: field '%s' converted -> %s", k,
+                  j == null ? "null" : j.getClass().getSimpleName());
+              ed.set(k, j);
+            });
+            break;
+
+          case MAP_VALUE:
+            v.getMapValue().getEntriesMap().forEach((k, vv) -> {
+              LogManager.instance().log(this, Level.FINE, "EMBEDDED: field '%s' raw kind=%s", k, vv.getKindCase());
+              Object j = embeddedTypeFinal != null ? toJavaForProperty(db, ed, embeddedTypeFinal, k, vv) :
+                  fromGrpcValue(vv);
+              LogManager.instance().log(this, Level.FINE, "EMBEDDED: field '%s' converted -> %s", k,
+                  j == null ? "null" : j.getClass().getSimpleName());
+              ed.set(k, j);
+            });
+            break;
+
+          default:
+            // Shouldn't happen; be safe
+            LogManager.instance()
+                .log(this, Level.FINE, "EMBEDDED: unexpected kind=%s, falling back to Map for prop='%s'",
+                    v.getKindCase(), propName);
+            return fromGrpcValue(v);
+        }
+
+        LogManager.instance()
+            .log(this, Level.FINE, "EMBEDDED: built embedded doc type='%s' for prop='%s'", embeddedTypeName, propName);
+        return ed;
+      }
+
+      case MAP:
+        if (v.getKindCase() == GrpcValue.KindCase.MAP_VALUE) {
+          var m = new LinkedHashMap<String, Object>();
+          v.getMapValue().getEntriesMap().forEach((k, vv) -> m.put(k, fromGrpcValue(vv)));
+          return m;
+        }
+        return null;
+
+      case LIST:
+        if (v.getKindCase() == GrpcValue.KindCase.LIST_VALUE) {
+          var list = new ArrayList<>();
+          for (GrpcValue item : v.getListValue().getValuesList()) {
+            list.add(fromGrpcValue(item));
+          }
+          return list;
+        }
+        return null;
+      case ARRAY_OF_SHORTS: {
+        if (v.getKindCase() == GrpcValue.KindCase.LIST_VALUE) {
+          var out = new ArrayList<Short>();
+          for (GrpcValue item : v.getListValue().getValuesList()) {
+            Object o = fromGrpcValue(item);
+            if (o instanceof Number n)
+              out.add(n.shortValue());
+            else if (o instanceof String s)
+              out.add(Short.parseShort(s));
+          }
+          return out;
+        }
+        return null;
+      }
+
+      case ARRAY_OF_INTEGERS: {
+        if (v.getKindCase() == GrpcValue.KindCase.LIST_VALUE) {
+          var out = new ArrayList<Integer>();
+          for (GrpcValue item : v.getListValue().getValuesList()) {
+            Object o = fromGrpcValue(item);
+            if (o instanceof Number n)
+              out.add(n.intValue());
+            else if (o instanceof String s)
+              out.add(Integer.parseInt(s));
+          }
+          return out;
+        }
+        return null;
+      }
+
+      case ARRAY_OF_LONGS: {
+        if (v.getKindCase() == GrpcValue.KindCase.LIST_VALUE) {
+          var out = new ArrayList<Long>();
+          for (GrpcValue item : v.getListValue().getValuesList()) {
+            Object o = fromGrpcValue(item);
+            if (o instanceof Number n)
+              out.add(n.longValue());
+            else if (o instanceof String s)
+              out.add(Long.parseLong(s));
+          }
+          return out;
+        }
+        return null;
+      }
+
+      case ARRAY_OF_FLOATS: {
+        if (v.getKindCase() == GrpcValue.KindCase.LIST_VALUE) {
+          var out = new ArrayList<Float>();
+          for (GrpcValue item : v.getListValue().getValuesList()) {
+            Object o = fromGrpcValue(item);
+            if (o instanceof Number n)
+              out.add(n.floatValue());
+            else if (o instanceof String s)
+              out.add(Float.parseFloat(s));
+          }
+          return out;
+        }
+        return null;
+      }
+
+      case ARRAY_OF_DOUBLES: {
+        if (v.getKindCase() == GrpcValue.KindCase.LIST_VALUE) {
+          var out = new ArrayList<Double>();
+          for (GrpcValue item : v.getListValue().getValuesList()) {
+            Object o = fromGrpcValue(item);
+            if (o instanceof Number n)
+              out.add(n.doubleValue());
+            else if (o instanceof String s)
+              out.add(Double.parseDouble(s));
+          }
+          return out;
+        }
+        return null;
+      }
+
+      case DATETIME_SECOND:
+      case DATETIME_MICROS:
+      case DATETIME_NANOS: {
+        // Keep full nanosecond precision from the proto Timestamp (matching the parameter-binding
+        // path fromGrpcValue). Type.convert() truncates the Instant to the column's declared
+        // precision via DateUtils.getPrecisionFromType(...); a java.util.Date would collapse the
+        // value to milliseconds up front, discarding the sub-millisecond digits these types keep.
+        return switch (v.getKindCase()) {
+          case TIMESTAMP_VALUE -> GrpcTypeConverter.tsToInstant(v.getTimestampValue());
+          case INT64_VALUE -> new Date(v.getInt64Value()); // epoch ms expected
+          case STRING_VALUE -> {
+            // Issue #5045 (COR-12): mirror the DATE/DATETIME branch. A numeric string is epoch
+            // milliseconds (backward compatible); anything else is parsed as ISO-8601 (or a
+            // schema-configured format) instead of throwing NumberFormatException. Return an Instant
+            // (not java.util.Date) so sub-millisecond precision survives - Type.convert() truncates
+            // to the column's declared precision.
+            final String s = v.getStringValue();
+            // Issue #9969: see the DATE/DATETIME branch
+            if (GrpcTemporalCodec.ZONED_DATETIME.equalsIgnoreCase(v.getLogicalType())
+                && GrpcTemporalCodec.decodeString(s, v.getLogicalType()) instanceof ZonedDateTime zdt)
+              yield zdt.toInstant();
+            try {
+              yield Instant.ofEpochMilli(Long.parseLong(s));
+            } catch (final NumberFormatException ignored) {
+              final Long nanos = DateUtils.dateTimeToTimestamp(db, s, ChronoUnit.NANOS);
+              yield nanos != null ? Instant.ofEpochSecond(0L, nanos) : null;
+            }
+          }
+          default -> null;
+        };
+      }
+    }
+
+    // default fallback
+    return fromGrpcValue(v);
+  }
+
+  private String generateTransactionId() {
+    // UUID (CSPRNG-backed) instead of System.nanoTime(): high-entropy so it cannot be enumerated by an
+    // attacker guessing values around a known point in time, and collision-free so two concurrent begins
+    // can never map to the same id and drive one another's server-side transaction.
+    return "tx_" + UUID.randomUUID();
+  }
+
+  private static String langOrDefault(String language) {
+    return language == null || language.isEmpty() ? "sql" : language;
+  }
+
+  // ---- Debug helpers ----
+
+  /**
+   * The FINE traces of the conversions describe a value by its shape - type, length, size - and show what it holds only
+   * when this is set, the same opt-in the client's {@code ProtoUtils} reads. The traces became reachable once their
+   * guards started following the logging configuration (#9984), and turning a logger to FINE to watch the wire must
+   * not also start copying record content into the log.
+   */
+  private static final boolean LOG_SHOW_VALUES = Boolean.getBoolean("arcadedb.grpc.log.showString");
+
+  private static String summarizeJava(Object o) {
+    if (o == null)
+      return "null";
+    try {
+      if (o instanceof CharSequence s)
+        return LOG_SHOW_VALUES ?
+            "String(" + s.length() + ")=\"" + (s.length() > 120 ? s.subSequence(0, 120) + "…" : s) + "\"" :
+            "String(" + s.length() + ")";
+      if (o instanceof byte[] b)
+        return "bytes[" + b.length + "]";
+      if (o instanceof Collection<?> c)
+        return o.getClass().getSimpleName() + "[size=" + c.size() + "]";
+      if (o instanceof Map<?, ?> m)
+        return o.getClass().getSimpleName() + "[size=" + m.size() + "]";
+      if (o instanceof Identifiable id)
+        return o.getClass().getSimpleName() + "(" + id.getIdentity() + ")";
+      return LOG_SHOW_VALUES ? o.getClass().getSimpleName() + "(" + o + ")" : o.getClass().getSimpleName();
+    } catch (Exception e) {
+      return o.getClass().getSimpleName();
+    }
+  }
+
+  private static String summarizeResult(final Result result) {
+    if (LOG_SHOW_VALUES)
+      return String.valueOf(result);
+    return "Result(rid=" + result.getIdentity().map(Object::toString).orElse("none") + ", properties=" + result.getPropertyNames() + ")";
+  }
+
+  private static String summarizeGrpc(GrpcValue v) {
+    if (v == null)
+      return "GrpcValue(null)";
+    if (!LOG_SHOW_VALUES)
+      return switch (v.getKindCase()) {
+        case STRING_VALUE -> "STRING(" + v.getStringValue().length() + ")";
+        case BYTES_VALUE -> "BYTES[" + v.getBytesValue().size() + "]";
+        case LIST_VALUE -> "LIST[size=" + v.getListValue().getValuesCount() + "]";
+        case MAP_VALUE -> "MAP[size=" + v.getMapValue().getEntriesCount() + "]";
+        case EMBEDDED_VALUE -> "EMBEDDED[type=" + v.getEmbeddedValue().getType() + ", size=" + v.getEmbeddedValue().getFieldsCount() + "]";
+        case LINK_VALUE -> "LINK(" + v.getLinkValue().getRid() + ")";
+        default -> v.getKindCase().name();
+      };
+    switch (v.getKindCase()) {
+      case BOOL_VALUE:
+        return "BOOL(" + v.getBoolValue() + ")";
+      case INT32_VALUE:
+        return "INT32(" + v.getInt32Value() + ")";
+      case INT64_VALUE:
+        return "INT64(" + v.getInt64Value() + ")";
+      case FLOAT_VALUE:
+        return "FLOAT(" + v.getFloatValue() + ")";
+      case DOUBLE_VALUE:
+        return "DOUBLE(" + v.getDoubleValue() + ")";
+      case STRING_VALUE: {
+        String s = v.getStringValue();
+        return "STRING(" + s.length() + ")=\"" + (s.length() > 120 ? s.substring(0, 120) + "…" : s) + "\"";
+      }
+      case BYTES_VALUE:
+        return "BYTES[" + v.getBytesValue().size() + "]";
+      case TIMESTAMP_VALUE:
+        return "TIMESTAMP(" + v.getTimestampValue().getSeconds() + "." + v.getTimestampValue().getNanos() + ")";
+      case LIST_VALUE:
+        return "LIST[size=" + v.getListValue().getValuesCount() + "]";
+      case MAP_VALUE:
+        return "MAP[size=" + v.getMapValue().getEntriesCount() + "]";
+      case EMBEDDED_VALUE:
+        return "EMBEDDED[type=" + v.getEmbeddedValue().getType() + ", size=" + v.getEmbeddedValue().getFieldsCount() + "]";
+      case LINK_VALUE:
+        return "LINK(" + v.getLinkValue().getRid() + ")";
+      case DECIMAL_VALUE:
+        return "DECIMAL(" + GrpcTypeConverter.toBigDecimal(v.getDecimalValue()) + ")";
+      case KIND_NOT_SET:
+      default:
+        return "GrpcValue(KIND_NOT_SET)";
+    }
+  }
+
+  private GrpcValue dbgEnc(String where, Object in, GrpcValue out, String ctx) {
+    // Guard the eager summary building so nothing is allocated at the default (non-debug) log level.
+    if (LogManager.instance().isLoggable(this, Level.FINE))
+      LogManager.instance()
+          .log(this, Level.FINE, "GRPC-ENC [%s]%s in=%s -> out=%s", where, ctx == null ? "" : " " + ctx,
+              summarizeJava(in),
+              summarizeGrpc(out));
+    return out;
+  }
+
+  private Object dbgDec(String where, GrpcValue in, Object out, String ctx) {
+    // Guard the eager summary building so nothing is allocated at the default (non-debug) log level.
+    if (LogManager.instance().isLoggable(this, Level.FINE))
+      LogManager.instance()
+          .log(this, Level.FINE, "GRPC-DEC [%s]%s in=%s -> out=%s", where, ctx == null ? "" : " " + ctx,
+              summarizeGrpc(in),
+              summarizeJava(out));
+    return out;
+  }
+
+  // --- Gson structural encoder: JsonElement -> GrpcValue ---
+  private GrpcValue gsonToGrpc(JsonElement n) {
+
+    GrpcValue.Builder b = GrpcValue.newBuilder();
+
+    if (n == null || n.isJsonNull()) {
+      return b.build(); // KIND_NOT_SET => null on the client
+    }
+
+    if (n.isJsonPrimitive()) {
+      JsonPrimitive p = n.getAsJsonPrimitive();
+      if (p.isBoolean())
+        return b.setBoolValue(p.getAsBoolean()).build();
+      if (p.isNumber()) {
+        BigDecimal bd;
+        try {
+          bd = p.getAsBigDecimal();
+        } catch (Exception e) {
+          return b.setDoubleValue(p.getAsDouble()).build();
+        }
+        if (bd.scale() == 0) {
+          try {
+            int i = bd.intValueExact();
+            return b.setInt32Value(i).build();
+          } catch (ArithmeticException ignore) {
+          }
+          try {
+            long l = bd.longValueExact();
+            return b.setInt64Value(l).build();
+          } catch (ArithmeticException ignore) {
+          }
+        }
+        return b.setDecimalValue(GrpcTypeConverter.toGrpcDecimal(bd)).build();
+      }
+      if (p.isString())
+        return b.setStringValue(p.getAsString()).build();
+      return b.setStringValue(p.getAsString()).build();
+    }
+
+    if (n.isJsonArray()) {
+      GrpcList.Builder lb = GrpcList.newBuilder();
+      for (JsonElement e : n.getAsJsonArray()) {
+        lb.addValues(gsonToGrpc(e));
+      }
+      return b.setListValue(lb.build()).build();
+    }
+
+    if (n.isJsonObject()) {
+      GrpcMap.Builder mb = GrpcMap.newBuilder();
+      JsonObject obj = n.getAsJsonObject();
+      for (var entry : obj.entrySet()) {
+        mb.putEntries(entry.getKey(), gsonToGrpc(entry.getValue()));
+      }
+      return b.setMapValue(mb.build()).build();
+    }
+
+    return b.setStringValue(n.toString()).build();
+  }
+
+  static final class ProjectionConfig {
+    final boolean            include;
+    final ProjectionEncoding enc;
+    final int                softLimitBytes; // 0 = no soft limit
+
+    // Running counter for MAP/JSON builds:
+    final    AtomicInteger used      = new AtomicInteger(0);
+    volatile boolean       truncated = false;
+
+    ProjectionConfig(boolean include, ProjectionEncoding enc, int softLimitBytes) {
+      this.include = include;
+      this.enc = enc == null ? ProjectionEncoding.PROJECTION_AS_LINK : enc;
+      this.softLimitBytes = Math.max(softLimitBytes, 0);
+    }
+
+    boolean wouldExceed(int add) {
+      if (softLimitBytes <= 0)
+        return false;
+      int after = used.addAndGet(add);
+      if (after > softLimitBytes) {
+        truncated = true;
+      }
+      return after > softLimitBytes;
+    }
+
+    public boolean isInclude() {
+      return include;
+    }
+
+    public ProjectionEncoding getEnc() {
+      return enc;
+    }
+  }
+}

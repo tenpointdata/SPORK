@@ -289,9 +289,9 @@ function displayMetrics() {
   // Database Operations table (metrics with rate tracking)
   // The three page-merge counters (#5608) sit under MVCC Contention on purpose: a merge is contention the engine
   // absorbed instead of turning into a retry, and a decline is contention it refused to absorb.
-  var rateTrackedMetrics = ["writeTx", "readTx", "txRollbacks", "queries", "concurrentModificationExceptions",
+  var rateTrackedMetrics = ["writeTx", "readTx", "txRollbacks", "txRetries", "queries", "concurrentModificationExceptions",
     "edgeAppendMerges", "txPageSlotMerges", "mergesDeclinedByCoverage"];
-  var rateTrackedLabels = { writeTx: "Write Tx", readTx: "Read Tx", txRollbacks: "Tx Rollbacks", queries: "Queries",
+  var rateTrackedLabels = { writeTx: "Write Tx", readTx: "Read Tx", txRollbacks: "Tx Rollbacks", txRetries: "Tx Retries", queries: "Queries",
     concurrentModificationExceptions: "MVCC Contention", edgeAppendMerges: "Edge-Append Page Merges",
     txPageSlotMerges: "Slot Page Merges", mergesDeclinedByCoverage: "Page Merges Declined" };
   var dbOpsHtml = "";
@@ -312,7 +312,7 @@ function displayMetrics() {
   // Profiler details table (remaining metrics without rate tracking)
   var skipProfiler = { cpuLoad: 1, ramHeapUsed: 1, ramHeapMax: 1, ramOsUsed: 1, ramOsTotal: 1,
     diskFreeSpace: 1, diskUsedSpace: 1, diskTotalSpace: 1, diskDirectory: 1, readCacheUsed: 1, cacheMax: 1, configuration: 1,
-    writeTx: 1, readTx: 1, txRollbacks: 1, queries: 1, concurrentModificationExceptions: 1,
+    writeTx: 1, readTx: 1, txRollbacks: 1, txRetries: 1, queries: 1, concurrentModificationExceptions: 1,
     edgeAppendMerges: 1, txPageSlotMerges: 1, mergesDeclinedByCoverage: 1 };
   var profilerHtml = "";
   var profilerNames = Object.keys(p).sort();
@@ -360,7 +360,9 @@ function displayMetrics() {
   // (SparseVectorScoringPool) and "parallel_scan" (ParallelScanProducerPool). Each pool's gauges
   // are: pool.size, pool.active, queue.depth, queue.capacity_remaining, tasks.completed,
   // tasks.caller_run_fallbacks, tasks.reclaimed. The sparse-vector pool adds pool.reserved, queries.in_flight and
-  // queries.split, which explain its per-query decision to parallelise or not (#4085). The per-server pools
+  // queries.split, which explain its per-query decision to parallelise or not (#4085). "dense_vector" (VectorSearchPool)
+  // searches the buckets of one LSM_VECTOR index in parallel and adds queries.in_flight, queries.fan_out and queries.serial
+  // for the same reason. The per-server pools
   // (security_refresh, and on an HA node security_seed and security_catch_up) add tasks.coalesced (#7856). The
   // other HA per-instance pools (#8856) add tasks.rejected where they refuse work (snapshot_install,
   // channel_recovery) and tasks.coalesced where they skip work already queued (channel_recovery).
@@ -368,6 +370,7 @@ function displayMetrics() {
   // arcadedb.queryMaxConcurrent, Queue Depth the waiting ones, Rejected the ones refused with a 503.
   var ex = serverData.metrics.executors || {};
   var executorRowLabels = { "query": "Query Parallelism", "sparse_vector": "Sparse Vector Scoring",
+      "dense_vector": "Dense Vector Search",
       "parallel_scan": "Parallel Scan Producers", "async_command": "Async DDL Commands",
       "security_refresh": "Security Permission Refresh", "security_seed": "HA Security Seed",
       "security_catch_up": "HA Security Catch-Up", "snapshot_install": "HA Snapshot Install",

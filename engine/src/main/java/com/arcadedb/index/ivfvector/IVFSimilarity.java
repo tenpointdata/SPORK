@@ -21,55 +21,25 @@ package com.arcadedb.index.ivfvector;
 import java.util.Locale;
 
 /**
- * Similarity functions of a {@code LSM_IVF_VECTOR} index. The index scores "higher is closer" internally and maps the
- * final score to the distance convention of {@code LSM_VECTOR} ({@code vector.neighbors} answers a {@code distance}
- * column that sorts ascending), so a caller switching index types sees the same numbers for the same vectors:
- * {@code 2 * (1 - cos)} for COSINE, the squared L2 distance for EUCLIDEAN, the negated dot product for DOT_PRODUCT and
- * the number of differing bits for HAMMING.
+ * Similarity of an {@code LSM_IVF_VECTOR} index. Unlike the dense {@code LSM_VECTOR} family this is not jvector's
+ * {@code VectorSimilarityFunction}: {@link #HAMMING} is a first-class member here, for perceptual hashes (PDQ) and other
+ * binary embeddings that are compared bit by bit and never reranked.
+ * <p>
+ * Every search answers a DISTANCE (lower is nearer), with the same shape the {@code LSM_VECTOR} index gives so the two can
+ * be swapped behind {@code vector.neighbors}: {@code 1 - cos} for COSINE, the squared L2 for EUCLIDEAN, {@code -dot} for
+ * DOT_PRODUCT and the bit count for HAMMING.
  */
 public enum IVFSimilarity {
-  COSINE((byte) 0), DOT_PRODUCT((byte) 1), EUCLIDEAN((byte) 2), HAMMING((byte) 3);
+  COSINE, DOT_PRODUCT, EUCLIDEAN, HAMMING;
 
-  private final byte code;
-
-  IVFSimilarity(final byte code) {
-    this.code = code;
-  }
-
-  public byte code() {
-    return code;
-  }
-
-  public static IVFSimilarity fromCode(final byte code) {
-    for (final IVFSimilarity s : values())
-      if (s.code == code)
-        return s;
-    throw new IllegalArgumentException("Unknown IVF similarity code: " + code);
-  }
-
-  public static IVFSimilarity parse(final String value) {
-    if (value == null)
-      return COSINE;
-    final String normalized = value.trim().toUpperCase(Locale.ROOT);
+  public static IVFSimilarity parse(final String name) {
+    if (name == null)
+      throw new IllegalArgumentException("similarity is null. Supported values: COSINE, DOT_PRODUCT, EUCLIDEAN, HAMMING");
     try {
-      return valueOf(normalized);
+      return valueOf(name.trim().toUpperCase(Locale.ROOT));
     } catch (final IllegalArgumentException e) {
       throw new IllegalArgumentException(
-          "Invalid LSM_IVF_VECTOR similarity: '" + value + "'. Supported values: COSINE, DOT_PRODUCT, EUCLIDEAN, HAMMING");
+          "Invalid similarity function: " + name + ". Supported values: COSINE, DOT_PRODUCT, EUCLIDEAN, HAMMING");
     }
-  }
-
-  /**
-   * Maps an internal "higher is closer" score to the distance {@code vector.neighbors} reports.
-   *
-   * @param score for COSINE the cosine itself (the index normalizes its vectors), for DOT_PRODUCT the dot product, for
-   *              EUCLIDEAN the NEGATED squared distance and for HAMMING the negated bit count
-   */
-  public float scoreToDistance(final float score) {
-    return switch (this) {
-      case COSINE -> 2.0f * (1.0f - score);
-      case DOT_PRODUCT -> -score;
-      case EUCLIDEAN, HAMMING -> -score;
-    };
   }
 }

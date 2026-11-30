@@ -26,6 +26,7 @@ import com.arcadedb.query.sql.parser.MatchStatement;
 import com.arcadedb.query.sql.parser.OrderBy;
 import com.arcadedb.query.sql.parser.SelectStatement;
 import com.arcadedb.query.sql.parser.Statement;
+import com.arcadedb.database.BaseDocument;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.ProtocolContext;
 import com.arcadedb.database.DatabaseContext;
@@ -6089,6 +6090,63 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         e -> toSearchStatus("FullTextSearch", e));
   }
 
+  // Saved selections (docs/spork/03-f1-selections-design.md): the eight RPCs share SelectionService with the HTTP
+  // /api/v1/selection/* routes and the MCP selection tools, through GrpcSelections. None joins a client transaction, like the
+  // HTTP routes: a write runs as a Cypher write-procedure call, which under HA a follower forwards to the leader itself.
+
+  @Override
+  public void saveSelection(final SaveSelectionRequest request, final StreamObserver<SelectionHandle> resp) {
+    selectionCall(resp, "SaveSelection", request.getDatabase(), request.getCredentials(), db -> GrpcSelections.save(db, request));
+  }
+
+  @Override
+  public void combineSelections(final CombineSelectionsRequest request, final StreamObserver<SelectionHandle> resp) {
+    selectionCall(resp, "CombineSelections", request.getDatabase(), request.getCredentials(),
+        db -> GrpcSelections.combine(db, request));
+  }
+
+  @Override
+  public void compareSelections(final CompareSelectionsRequest request, final StreamObserver<CompareSelectionsResponse> resp) {
+    selectionCall(resp, "CompareSelections", request.getDatabase(), request.getCredentials(),
+        db -> GrpcSelections.compare(db, request));
+  }
+
+  @Override
+  public void selectionVenn(final SelectionVennRequest request, final StreamObserver<SelectionVennResponse> resp) {
+    selectionCall(resp, "SelectionVenn", request.getDatabase(), request.getCredentials(), db -> GrpcSelections.venn(db, request));
+  }
+
+  @Override
+  public void getSelection(final GetSelectionRequest request, final StreamObserver<SelectionHandle> resp) {
+    selectionCall(resp, "GetSelection", request.getDatabase(), request.getCredentials(), db -> GrpcSelections.get(db, request));
+  }
+
+  @Override
+  public void selectionMembers(final SelectionMembersRequest request, final StreamObserver<SelectionMembersResponse> resp) {
+    selectionCall(resp, "SelectionMembers", request.getDatabase(), request.getCredentials(),
+        db -> GrpcSelections.members(db, request));
+  }
+
+  @Override
+  public void dropSelection(final DropSelectionRequest request, final StreamObserver<DropSelectionResponse> resp) {
+    selectionCall(resp, "DropSelection", request.getDatabase(), request.getCredentials(), db -> GrpcSelections.drop(db, request));
+  }
+
+  @Override
+  public void purgeSelections(final PurgeSelectionsRequest request, final StreamObserver<PurgeSelectionsResponse> resp) {
+    selectionCall(resp, "PurgeSelections", request.getDatabase(), request.getCredentials(),
+        db -> GrpcSelections.purge(db, request));
+  }
+
+  /**
+   * One selection RPC: authenticated and resolved like the search RPCs, outside any client transaction, and answered with the
+   * same status mapping, under which a refusal of the shared service (an IllegalArgumentException) is INVALID_ARGUMENT.
+   */
+  private <T> void selectionCall(final StreamObserver<T> resp, final String operation, final String databaseName,
+      final DatabaseCredentials credentials, final DatabaseRead<T> body) {
+    GrpcUnaryCall.respond(resp, () -> readInTransaction(null, databaseName, credentials, body), e -> toSearchStatus(operation, e));
+  }
+
   /**
    * A read body dispatched by {@link #readInTransaction}. Declared instead of {@link Function} so a body may
    * raise a checked exception - {@code TimeSeriesGateway.latest} throws {@link java.io.IOException} - without
@@ -6525,7 +6583,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     return builder.build();
   }
 
-  private GrpcRecord convertToGrpcRecord(Record dbRecord, Database db) {
+  // Package-private for GrpcRecordGavVertexPropertiesTest
+  GrpcRecord convertToGrpcRecord(Record dbRecord, Database db) {
 
     GrpcRecord.Builder builder = GrpcRecord.newBuilder().setRid(dbRecord.getIdentity().toString());
 
@@ -6537,11 +6596,22 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       if (doc.getIdentity() != null)
         builder.setRid(doc.getIdentity().toString());
 
-      // set all properties
+      // set all properties, read off the record in ONE pass (SPORK retrieval speed, item S4): getPropertyNames() then get() per
+      // name walked the record header once per property. For a record-backed document toMap(false) answers the same names and
+      // values in the same order. Any other implementation is read name by name: a GAVVertex answers get() from the view's
+      // column store and toMap() from the live record, which disagree once a commit lands after the snapshot pin
       final boolean debug = LogManager.instance().isLoggable(this, Level.FINE);
-      for (String propertyName : doc.getPropertyNames()) {
-
-        Object value = doc.get(propertyName);
+      final Map<String, Object> stored;
+      if (doc instanceof BaseDocument)
+        stored = doc.toMap(false);
+      else {
+        stored = new LinkedHashMap<>();
+        for (final String name : doc.getPropertyNames())
+          stored.put(name, doc.get(name));
+      }
+      for (final Map.Entry<String, Object> entry : stored.entrySet()) {
+        final String propertyName = entry.getKey();
+        final Object value = entry.getValue();
 
         if (value != null) {
 

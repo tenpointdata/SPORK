@@ -1,0 +1,1562 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.integration.importer.format;
+
+import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.DocumentValidator;
+import com.arcadedb.database.DocumentValidator.LinkTargetTypeDeferral;
+import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.ImmutableEmbeddedDocument;
+import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.MutableEmbeddedDocument;
+import com.arcadedb.database.Record;
+import com.arcadedb.database.RID;
+import com.arcadedb.graph.MutableEdge;
+import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.engine.timeseries.ColumnDefinition;
+import com.arcadedb.engine.timeseries.DownsamplingTier;
+import com.arcadedb.engine.timeseries.TimeSeriesEngine;
+import com.arcadedb.engine.timeseries.TimeSeriesGateway;
+import com.arcadedb.engine.timeseries.TimeSeriesStorableRows;
+import com.arcadedb.engine.timeseries.codec.TimeSeriesCodec;
+import com.arcadedb.exception.RecordVetoedException;
+import com.arcadedb.index.CompressedRID2RIDIndex;
+import com.arcadedb.index.lsm.LSMTreeIndexAbstract.NULL_STRATEGY;
+import com.arcadedb.integration.importer.AnalyzedEntity.EntityType;
+import com.arcadedb.integration.importer.AnalyzedSchema;
+import com.arcadedb.integration.importer.ConsoleLogger;
+import com.arcadedb.integration.importer.ImportException;
+import com.arcadedb.integration.importer.ImporterContext;
+import com.arcadedb.integration.importer.ImporterSettings;
+import com.arcadedb.integration.importer.Parser;
+import com.arcadedb.integration.importer.SourceSchema;
+import com.arcadedb.integration.misc.ValueTypeHints;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.LocalEdgeType;
+import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.LocalTimeSeriesType;
+import com.arcadedb.schema.LocalVertexType;
+import com.arcadedb.schema.Property;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.TimeSeriesType;
+import com.arcadedb.schema.TimeSeriesTypeBuilder;
+import com.arcadedb.schema.Type;
+import com.arcadedb.schema.TypeBuilder;
+import com.arcadedb.schema.TypeFullTextIndexBuilder;
+import com.arcadedb.schema.TypeLSMSparseVectorIndexBuilder;
+import com.arcadedb.schema.TypeLSMVectorIndexBuilder;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.serializer.json.NonFiniteNumbers;
+import com.arcadedb.utility.FileUtils;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.logging.Level;
+
+/**
+ * Reads a logical (JSONL) export back into a database: the schema line, then the documents, vertices, edges and
+ * TIMESERIES sample chunks {@code JsonlExporterFormat} wrote.
+ * <p>
+ * <b>Embedded only, like every other importer format</b> (issue #7701). The target is a {@code DatabaseInternal}
+ * from {@link #load} down, and {@code AbstractImporter} opens it with a local {@code DatabaseFactory}, so this
+ * class cannot drive a {@code RemoteDatabase} for a TIMESERIES sample - {@link #loadTimeSeriesSamples} writes
+ * through {@code LocalTimeSeriesType.getEngine()} - nor for a document, a vertex or an edge.
+ * <p>
+ * That is not a gap in what a remote CLIENT can do, because the restore it needs is a statement rather than a
+ * library: {@code IMPORT DATABASE '<url>'} is ordinary SQL, so a {@code RemoteDatabase} issues it like any other
+ * command and the server runs this importer against its own embedded database. {@code CREATE TIMESERIES TYPE}
+ * carries the per-column codecs (issue #7689) and the column ORDER (issue #7702) that a TIMESERIES restore needs,
+ * so the type it rebuilds on that path is the one the export recorded.
+ * {@code Issue7701RemoteTimeSeriesLogicalRestoreIT} drives the whole round trip through remote handles only.
+ *
+ * @author Luca Garulli (l.garulli@arcadedata.com)
+ */
+public class JsonlImporterFormat extends AbstractImporterFormat {
+
+  private ConsoleLogger          logger;
+  private CompressedRID2RIDIndex ridIndex;
+
+  // Issue #6460: LINK / LIST-of-LINK / MAP-of-LINK property values are remapped through ridIndex as soon as they are
+  // loaded (loadProperties() below). A value that cannot be resolved yet - it references a record appearing LATER in
+  // the source stream - is a forward reference: the referenced record's old-to-new RID mapping does not exist yet.
+  // Rather than leaving it silently wrong (the original bug) or failing the whole record, the record's own new RID
+  // and, per still-unresolved property, the OLD/source RID value(s) that failed to resolve are remembered here and
+  // revisited in a reconciliation pass once the entire file has been read and every RID mapping is known (see
+  // reconcileUnresolvedLinks()).
+  //
+  // Issue #6795: the value used to be just the set of unresolved PROPERTY NAMES, so reconciliation re-applied
+  // ridIndex to every RID element of a LIST/MAP property, including ones pass 1 already resolved. On a normal
+  // same-schema restore the source and target RID spaces overlap, so an already-correct element (now holding its
+  // NEW target RID) could equal another record's OLD source RID and get silently re-pointed a second time.
+  // Recording the specific old-source RIDs left unresolved lets reconciliation touch only those elements.
+  //
+  // Issue #10201: each unresolved link is recorded with its exact PATH inside the property (a list position, a map key, an
+  // embedded document's property, at any depth), so reconciliation rewrites that element and nothing else, and a link whose
+  // target never arrives - deleted before the export, or left out of it - is set to null instead of being left on its old
+  // RID, which after the import names another record.
+  private final Map<RID, List<PendingLink>> pendingLinkReconciliation = new HashMap<>();
+
+  /** A link that pass 1 could not resolve: where it is in the record, and the source RID it holds. */
+  private record PendingLink(String property, Object[] path, RID oldRid) {
+  }
+
+  /**
+   * Records - or TIMESERIES samples - accumulated before the periodic commit in {@link #load} fires.
+   */
+  private static final int COMMIT_EVERY = 1_000;
+
+  /** The most buckets one type creation takes: the rest of an exported type's buckets are added after it exists. */
+  private static final int MAX_BUCKETS_PER_CREATION = 32;
+
+  /**
+   * TIMESERIES samples appended since the last commit. One {@code "ts"} line carries a whole chunk of samples
+   * (up to {@code JsonlExporterFormat}'s own chunk size), so counting LINES the way {@code context.parsed} does
+   * would let a thousand such lines - a million samples - pile into a single transaction's WAL and dirty pages
+   * before it commits. Counted apart, so a chunk weighs what it actually costs.
+   */
+  private int timeSeriesSamplesSinceCommit;
+
+  /**
+   * The exported schema object, kept from the {@code "schema"} line so the schema-level members - triggers,
+   * materialized views, continuous aggregates, function libraries and extensions - can be restored once the RECORDS
+   * are in (issue #7886).
+   * <p>
+   * After the records, not with the types, and that ordering is the point. A trigger restored first fires on every
+   * record the import then loads, re-applying by hand what the source database had already applied and written into
+   * the very export being restored. A materialized view or continuous aggregate restored first is maintained
+   * incrementally against rows that are arriving for the second time, on top of the backing type the export
+   * restores as an ordinary type with its own rows. Both members are definitions the restore reinstates, not work
+   * it repeats.
+   */
+  private JSONObject importedSchema;
+
+  @Override
+  public void load(SourceSchema sourceSchema,
+      EntityType entityType,
+      Parser parser,
+      DatabaseInternal database,
+      ImporterContext context,
+      ImporterSettings settings) throws IOException {
+
+    logger = new ConsoleLogger(settings.verboseLevel);
+
+    logger.logLine(2, "Start importing... ");
+
+    // Governs the commit granularity below (see the loop): skip mode needs one record per transaction so a
+    // failed record's rollback can never discard an earlier, already-successful one riding in the same batch.
+    final boolean skipOnRowError = settings.isSkipOnRowError();
+
+    // "skip" mode commits/rolls back per record, so it must own the transaction outright - exactly like
+    // CSVImporterFormat/JSONImporterFormat (see ImporterSettings#isSkipOnRowError() and
+    // ImporterSettings#newExclusiveTransactionRequiredException()). Checked eagerly, before touching the database
+    // at all, so a caller-managed transaction's pending work is never at risk (issue #6561).
+    if (skipOnRowError && context.callerTransactionActiveOnEntry)
+      throw ImporterSettings.newExclusiveTransactionRequiredException();
+
+    // Whether the transaction the loop below will use belongs to the import, as opposed to predating it, and so
+    // whether the periodic commit, the rollback and the trailing commit may resolve it. Resolved once, here, rather
+    // than by re-reading callerTransactionActiveOnEntry at each of the three gates: the answer also depends on the
+    // transaction still being live, and after the begin() below one always is. Nothing between this line and that
+    // begin() touches the database, so this reading is the state that begin() will see (issue #7328).
+    final boolean ownsTransaction = context.importOwnsTransaction(database);
+
+    try (final InputStreamReader inputFileReader = new InputStreamReader(parser.getInputStream(),
+        DatabaseFactory.getDefaultCharset())) {
+      context.startedOn = System.currentTimeMillis();
+      final BufferedReader reader = new BufferedReader(inputFileReader);
+
+      ridIndex = new CompressedRID2RIDIndex(database, 1000, 1000);
+      pendingLinkReconciliation.clear();
+      timeSeriesSamplesSinceCommit = 0;
+      importedSchema = null;
+
+      if (!database.isTransactionActive())
+        database.begin();
+
+      String line;
+      while ((line = reader.readLine()) != null) {
+
+        // CHECKED BEFORE ANYTHING ELSE IN THE LOOP BODY, NOT ONLY AT THE BOTTOM: THE -onRowError skip 'continue'
+        // BELOW BYPASSES A CHECK PLACED AFTER IT, SO A RUN OF MALFORMED LINES BEING SKIPPED COULD KEEP READING
+        // PAST parsingLimitBytes'S BUDGET FOR AS LONG AS THE BAD LINES KEEP COMING. parser.getPosition() (NOT
+        // xmlReader.getLocation().getCharacterOffset()-STYLE PRECISION, WHICH HAS NO EQUIVALENT HERE): THE
+        // UNDERLYING BufferedReader DOES ITS OWN READ-AHEAD, SO THE SAME "BUDGET AS COARSE AS ONE BUFFER FULL"
+        // CAVEAT XML's ANALYZE()/LOAD() COMMENTS DESCRIBE APPLIES TO THIS CHECK TOO.
+        if (settings.parsingLimitBytes > 0 && parser.getPosition() > settings.parsingLimitBytes)
+          break;
+
+        var jsonLine = new JSONObject(line);
+        final String recordType = jsonLine.getString("t");
+
+        try {
+          switch (recordType) {
+          case "schema" -> loadSchema(database, context, settings, jsonLine.getJSONObject("c"));
+          case "d" -> loadDocument(database, context, jsonLine.getJSONObject("c"));
+          case "v" -> loadVertex(database, context, jsonLine.getJSONObject("c"));
+          case "e" -> loadEdge(database, context, jsonLine.getJSONObject("c"));
+          case "ts" -> loadTimeSeriesSamples(database, context, jsonLine.getJSONObject("c"), skipOnRowError);
+          }
+        } catch (final Exception e) {
+          // Every per-record failure (document/vertex/edge, and a broken schema entry too) funnels through here,
+          // issue #6468: logging, error counting and the abort/skip decision live in ONE place instead of being
+          // duplicated at each call site, which is also what keeps them from drifting out of sync with each other.
+          LogManager.instance().log(this, Level.SEVERE, "Error on importing '%s' record: %s", e, recordType, line);
+          context.errors.incrementAndGet();
+          if (!skipOnRowError)
+            throw new ImportException("Error on importing '" + recordType + "' record", e);
+
+          // -onRowError skip: a failed record must leave no partial write behind for a later periodic commit to
+          // durably persist - e.g. a vertex whose save() succeeded but whose RID-map bookkeeping then failed would
+          // otherwise sit in the database uncounted and unreachable by ridIndex, silently cascading into every edge
+          // that references it (the exact mechanism issue #6468 describes). Rolling back only this record's own
+          // uncommitted work - never the batch - is what makes that guarantee hold.
+          if (database.isTransactionActive())
+            database.rollback();
+          database.begin();
+          timeSeriesSamplesSinceCommit = 0;
+          continue;
+        }
+
+        context.parsed.incrementAndGet();
+
+        // Skip mode commits every record individually (see above and the field comment on skipOnRowError); the
+        // default "abort" mode keeps the coarser periodic commit for throughput, since any failure there aborts
+        // and rolls back the whole in-flight batch anyway (see the ImportException catch below). Neither runs at
+        // all when the caller already owns the active transaction (skip mode never reaches here - see the guard
+        // above): a caller-managed transaction is never ours to commit piecemeal, only to accumulate into and hand
+        // back to whoever owns it (issue #6561). ownsTransaction is that question, answered once above.
+        if (ownsTransaction && (skipOnRowError || context.parsed.get() % COMMIT_EVERY == 0
+            || timeSeriesSamplesSinceCommit >= COMMIT_EVERY)) {
+          database.commit();
+          database.begin();
+          timeSeriesSamplesSinceCommit = 0;
+        }
+
+        // SAME CAP AND SAME '>=' AS XMLImporterFormat.load() (ISSUE #7341): context.parsed IS INCREMENTED ONCE PER
+        // RECORD, SO STOPPING ONCE IT REACHES THE LIMIT IMPORTS EXACTLY -parsingLimitEntries RECORDS, NOT ONE MORE
+        // (#7482). KEPT AS A POST-PROCESSING CHECK, UNLIKE parsingLimitBytes ABOVE: THE RECORD THAT TRIPS THIS CAP
+        // IS MEANT TO STILL LAND, THE SAME WAY XML's DOES.
+        if (settings.parsingLimitEntries > 0 && context.parsed.get() >= settings.parsingLimitEntries)
+          break;
+      }
+
+      // Issue #6460: resolve any LINK / LIST-of-LINK / MAP-of-LINK property values that were still forward
+      // references when their owning record was loaded (see the field comment on pendingLinkReconciliation).
+      // Every RID mapping is known by now, so this is the only point where they can be reliably fixed up.
+      reconcileUnresolvedLinks(database, context, skipOnRowError, ownsTransaction);
+
+      // LAST, after every record has landed and every forward link has been reconciled - see the field comment on
+      // importedSchema for why these five members cannot be restored alongside the types (issue #7886).
+      restoreSchemaMembers(database, context);
+    } catch (ImportException e) {
+      // A per-record failure in default "abort" mode must fail the whole import loudly (issue #6468): rolling
+      // back the in-flight batch here - instead of committing it below - is what keeps a partial import from
+      // masquerading as a successful one, and the ownsTransaction guard mirrors JSONImporterFormat's contract of
+      // never discarding a caller's own transaction.
+      if (ownsTransaction && database.isTransactionActive())
+        database.rollback();
+      throw e;
+    } catch (ClassNotFoundException e) {
+      throw new RuntimeException(e);
+    } finally {
+      // Gated on ownsTransaction exactly like the ImportException catch above (issue #6561): a
+      // transaction that predates this import is never ours to commit, on success or on failure - it's left open
+      // for whoever owns it to decide.
+      if (ownsTransaction && database.isTransactionActive())
+        database.commit();
+    }
+    context.lastLapOn = System.currentTimeMillis();
+  }
+
+  /** At most what one creation takes: the buckets past it are added after the type exists. */
+  private static <T> TypeBuilder<T> withExportedBuckets(final TypeBuilder<T> builder, final int exportedBuckets) {
+    return exportedBuckets >= 0 ? builder.withTotalBuckets(Math.min(exportedBuckets, MAX_BUCKETS_PER_CREATION)) : builder;
+  }
+
+  private void loadSchema(DatabaseInternal database,
+      ImporterContext context,
+      ImporterSettings settings,
+      JSONObject importedSchema) {
+
+    logger.logLine(2, "Loading schema... ");
+    var databaseSchema = database.getSchema();
+    var importedSettings = importedSchema.getJSONObject("settings");
+    databaseSchema.setDateFormat(importedSettings.getString("dateFormat"));
+    databaseSchema.setDateTimeFormat(importedSettings.getString("dateTimeFormat"));
+    databaseSchema.setZoneId(ZoneId.of(importedSettings.getString("zoneId")));
+
+    var types = importedSchema.getJSONObject("types");
+
+    //create types
+    types.keySet()
+        .forEach(typeName -> {
+
+          var type = types.getJSONObject(typeName);
+          var typeType = type.getString("type");
+
+          // The bucket count is the export's too (issue #10201): recreated with the default, a type spread over several
+          // buckets to take concurrent writers came back on one
+          final int exportedBuckets = type.has("buckets") ? type.getJSONArray("buckets").length() : -1;
+          var docType = switch (typeType) {
+            case "v" -> withExportedBuckets(databaseSchema.buildVertexType().withName(typeName), exportedBuckets).create();
+            // An edge type's declarations are part of the schema, not decoration: recreating it with
+            // createEdgeType() alone silently turned a unidirectional type bidirectional, and would turn a
+            // LIGHTWEIGHT type into a record-backed one, changing the storage shape of every imported edge.
+            // UNIQUE is deliberately NOT set here - see the pass after the indexes below.
+            case "e" -> withExportedBuckets(databaseSchema.buildEdgeType().withName(typeName)
+                .withBidirectional(!type.has("bidirectional") || type.getBoolean("bidirectional"))
+                .withLightweight(type.getBoolean("lightweight", false)), exportedBuckets)
+                .create();
+            case "d" -> withExportedBuckets(databaseSchema.buildDocumentType().withName(typeName), exportedBuckets).create();
+            // A TIMESERIES type is exported as "t" and had no case here at all, so the switch's default threw and
+            // the whole import aborted at the schema line - not a partial restore, no restore (issue #7032).
+            case "t" -> createTimeSeriesType(databaseSchema, typeName, type);
+            default -> throw new IllegalStateException("Unexpected value: " + typeType);
+          };
+
+          // A type the export spread over more buckets than a creation takes gets the rest one by one, named as a creation
+          // names them
+          for (int i = docType.getBuckets(false).size(); !"t".equals(typeType) && i < exportedBuckets; ++i) {
+            final String bucketName = FileUtils.encode(typeName, databaseSchema.getEncoding()) + "_" + i;
+            docType.addBucket(databaseSchema.existsBucket(bucketName) ?
+                databaseSchema.getBucketByName(bucketName) :
+                databaseSchema.createBucket(bucketName));
+          }
+        });
+    // add properties
+    types.keySet()
+        .forEach(typeName -> {
+
+          var type = types.getJSONObject(typeName);
+          var docType = databaseSchema.getType(typeName);
+
+          var properties = type.getJSONObject("properties");
+          properties.keySet()
+              .forEach(propertyName -> {
+                var property = properties.getJSONObject(propertyName);
+                if (docType.existsProperty(propertyName)) {
+                  // A TIMESERIES type's columns are registered as properties by its own builder, so they already
+                  // exist by the time this pass runs and createProperty() would throw. Their CUSTOM metadata is
+                  // still the export's to restore - it is not something the builder can know.
+                  if (property.has("custom")) {
+                    final JSONObject custom = property.getJSONObject("custom");
+                    for (final String key : custom.keySet()) {
+                      if (docType instanceof LocalTimeSeriesType && "role".equalsIgnoreCase(key)) {
+                        // Exported from a database written before issue #7567, where ALTER PROPERTY ... CUSTOM role
+                        // was accepted and did nothing. Setting it now throws, and a restore that refuses turns a
+                        // usable backup into an unusable one, so the key is dropped with a warning instead - the
+                        // column's real role travels in the type definition, which is already restored.
+                        LogManager.instance().log(this, Level.WARNING,
+                            "Ignored the CUSTOM 'role' recorded on TIMESERIES property '%s.%s': a column's role comes "
+                                + "from the type definition, not from property metadata", typeName, propertyName);
+                        continue;
+                      }
+                      docType.getProperty(propertyName).setCustomValue(key, custom.get(key));
+                    }
+                  }
+                  if (docType instanceof LocalTimeSeriesType)
+                    restoreTimeSeriesColumnConstraints(typeName, propertyName, docType.getProperty(propertyName), property);
+                  return;
+                }
+                if (docType instanceof LocalTimeSeriesType tsType && !tsType.isDeclaredColumn(propertyName)) {
+                  // Same provenance: a property added to a TIMESERIES type with CREATE PROPERTY before issue #7567
+                  // was fixed. No sample in this export carries a value for it - the exporter writes the declared
+                  // columns - so skipping it loses nothing and keeps the restore from failing.
+                  LogManager.instance().log(this, Level.WARNING,
+                      "Skipped property '%s.%s' from the export: it is not a declared column of the TIMESERIES type "
+                          + "and no write could ever populate it", typeName, propertyName);
+                  return;
+                }
+                docType.createProperty(propertyName, property);
+              });
+
+        });
+
+    // Add super types
+    types.keySet()
+        .forEach(typeName -> {
+          var type = types.getJSONObject(typeName);
+          var docType = databaseSchema.getType(typeName);
+
+          var parents = type.getJSONArray("parents");
+          parents
+              .toList()
+              .stream()
+              .map(Object::toString)
+              .forEach(docType::addSuperType);
+        });
+
+    // Add indexes
+    types.keySet()
+        .forEach(typeName -> {
+          var type = types.getJSONObject(typeName);
+          var docType = databaseSchema.getType(typeName);
+
+          var indexes = type.getJSONObject("indexes");
+          indexes.keySet()
+              .forEach(index -> {
+                var idx = indexes.getJSONObject(index);
+                var idxType = Schema.INDEX_TYPE.valueOf(idx.getString("type"));
+                var idxFields = idx.getJSONArray("properties").toList().stream().map(Object::toString).toArray(String[]::new);
+
+                // LSM_VECTOR indexes carry their own metadata (dimensions, similarity, ...) and, unlike the other
+                // index types, do not serialise the "unique"/"nullStrategy" fields (issue #5069). Rebuild them
+                // through the dedicated vector builder so the exported metadata is restored instead of crashing.
+                if (idxType == Schema.INDEX_TYPE.LSM_VECTOR) {
+                  loadVectorIndex(databaseSchema, typeName, idxFields, idx);
+                  return;
+                }
+
+                // FULL_TEXT (analyzer, BM25 tuning, per-field boosts) and LSM_SPARSE_VECTOR (dimensions, modifier,
+                // weightQuantization) keep their real configuration entirely in their metadata, same as LSM_VECTOR
+                // above. getOrCreateTypeIndex() carries no metadata, so routing them through it silently dropped
+                // every one of those settings on restore even though the export carries them (issue #5650).
+                if (idxType == Schema.INDEX_TYPE.FULL_TEXT) {
+                  loadFullTextIndex(databaseSchema, typeName, idxFields, idx);
+                  return;
+                }
+                if (idxType == Schema.INDEX_TYPE.LSM_SPARSE_VECTOR) {
+                  loadSparseVectorIndex(databaseSchema, typeName, idxFields, idx);
+                  return;
+                }
+
+                var typeIndex = docType.getOrCreateTypeIndex(idxType, idx.getBoolean("unique"), idxFields);
+                typeIndex.setNullStrategy(NULL_STRATEGY.valueOf(idx.getString("nullStrategy")));
+              });
+
+        });
+
+    // Restore the UNIQUE declaration on edge types, last.
+    //
+    // On a regular edge type the constraint is materialised as the (@out, @in) index, which the export already
+    // carries and the loop above has just recreated. Declaring UNIQUE at type-creation time would have built a
+    // second one and collided with it - and would also have created the two endpoint properties before the
+    // property loop tried to. On a LIGHTWEIGHT type there is no index at all and the flag is the whole constraint.
+    types.keySet()
+        .forEach(typeName -> {
+          final JSONObject type = types.getJSONObject(typeName);
+          if ("e".equals(type.getString("type")) && type.getBoolean("unique", false)
+              && databaseSchema.getType(typeName) instanceof LocalEdgeType edgeType)
+            edgeType.setUnique(true);
+        });
+
+    // Type-level ALIASES and CUSTOM metadata (issue #7032). The export has always carried both, and the import
+    // restored neither, while property-level CUSTOM - handled a few lines up, by the same JSON, in adjacent code -
+    // was restored. A restored type silently lost every alias queries referred to it by and every custom key an
+    // application read back.
+    types.keySet()
+        .forEach(typeName -> {
+          final JSONObject type = types.getJSONObject(typeName);
+          final DocumentType docType = databaseSchema.getType(typeName);
+
+          if (!type.isNull("aliases")) {
+            final Set<String> aliases = new HashSet<>(type.getJSONArray("aliases").toListOfStrings());
+            if (!aliases.isEmpty())
+              try {
+                docType.setAliases(aliases);
+              } catch (final Exception e) {
+                // setAliases() refuses an alias another type already answers to, which an import into a
+                // NON-EMPTY target reaches without anything being wrong with the export. Same trade-off as the
+                // strategy restore below: the type keeps its own name, the import keeps going, and the log says
+                // what was dropped - aborting here would discard every record the file has not reached yet.
+                context.warnings.incrementAndGet();
+                LogManager.instance().log(this, Level.WARNING,
+                    "Cannot restore the aliases %s on type '%s': %s. The type is reachable by its own name only",
+                    e, aliases, typeName, e.getMessage() != null ? e.getMessage() : e.toString());
+              }
+          }
+
+          if (type.has("custom")) {
+            final JSONObject custom = type.getJSONObject("custom");
+            for (final String key : custom.keySet())
+              docType.setCustomValue(key, custom.get(key));
+          }
+        });
+
+    // The bucket-selection strategy goes LAST, for the reason LocalSchema's own loader puts it last: a
+    // PARTITIONED strategy binds to an index, so it can only be restored once the indexes above exist. Losing it
+    // is not cosmetic - the strategy is what spreads writes across buckets, and `thread` is the documented remedy
+    // for the single-bucket write contention the server warns about (issue #7032).
+    types.keySet()
+        .forEach(typeName -> {
+          final JSONObject type = types.getJSONObject(typeName);
+          if (!type.has("bucketSelectionStrategy"))
+            return;
+
+          final JSONObject strategy = type.getJSONObject("bucketSelectionStrategy");
+          final Object[] properties = strategy.has("properties") ?
+              strategy.getJSONArray("properties").toList().toArray() :
+              new Object[0];
+          try {
+            databaseSchema.getType(typeName).setBucketSelectionStrategy(strategy.getString("name"), properties);
+          } catch (final Exception e) {
+            // One type declining its strategy must not abort an import that has already recreated the schema and
+            // is about to load the records - same trade-off LocalSchema makes on open. The type falls back to
+            // round-robin, which costs the partition pruning and keeps the data.
+            context.warnings.incrementAndGet();
+            LogManager.instance().log(this, Level.WARNING,
+                "Cannot restore the '%s' bucket selection strategy on type '%s': %s. The type falls back to round-robin",
+                e, strategy.getString("name"), typeName, e.getMessage() != null ? e.getMessage() : e.toString());
+          }
+        });
+
+    // Kept for the post-record pass that restores the schema-level members (issue #7886), and kept HERE rather
+    // than on entry: every line above can throw, and under -onRowError skip the caller catches that, rolls the
+    // line back and carries on. A field set on entry would then have survived a schema line that was skipped, and
+    // the post-record pass would have restored triggers and views onto types this import never created.
+    this.importedSchema = importedSchema;
+
+    // final report
+    databaseSchema.getTypes()
+        .forEach(type -> logger.logLine(2, " - Created type %s: %s", type.getName(), type.toJSON()));
+  }
+
+  /**
+   * Restores the schema members that live beside {@code "types"} in the export: triggers, materialized views,
+   * continuous aggregates, {@code DEFINE FUNCTION} libraries and module extensions (issue #7886).
+   * <p>
+   * The exporter writes {@code LocalSchema.toJSON()} verbatim, so the file has carried all five all along. The
+   * import read {@code settings} and {@code types} out of it and silently dropped the rest: a restored database
+   * came back with no triggers, no views, no aggregates and no functions, reporting success and zero warnings.
+   * <p>
+   * The work itself is {@link LocalSchema#restoreSchemaMembersFromJSON}, the same method the schema-file loader
+   * uses, so a member added there is restored here too rather than having to be remembered twice. Merging rather
+   * than replacing: an import INTO a database that already has views of its own must not drop them because the
+   * export carried none.
+   * <p>
+   * Type-level {@code externalBuckets} is deliberately NOT restored, and that is not the same omission: it maps the
+   * SOURCE database's bucket names to the source's own paired {@code _ext} files, which the target does not have.
+   * The target derives its own map from the property flag - {@code createProperty(name, json)} calls
+   * {@code setExternal(true)}, which creates the paired bucket - so copying the source's would overwrite a correct
+   * map with names from another database.
+   */
+  private void restoreSchemaMembers(final DatabaseInternal database, final ImporterContext context) {
+    if (importedSchema == null)
+      // No "schema" line in this source: nothing was exported to restore.
+      return;
+
+    final int triggers = exportedMemberCount("triggers");
+    final int views = exportedMemberCount("materializedViews");
+    final int aggregates = exportedMemberCount("continuousAggregates");
+    final int libraries = exportedMemberCount("functions");
+    final int extensions = exportedMemberCount("extensions");
+
+    if (triggers + views + aggregates + libraries + extensions == 0)
+      // The export carries none of the five, which is the common case: an exporter writes the keys whether or not
+      // the database had anything under them. Returning here keeps a JSONL import that restores nothing from
+      // writing the schema configuration one more time than it used to.
+      return;
+
+    final LocalSchema schema = database.getSchema().getEmbedded();
+
+    final int failures = schema.restoreSchemaMembersFromJSON(importedSchema, LocalSchema.SchemaMemberSource.IMPORTED_FILE);
+    if (failures > 0) {
+      // Warnings and not errors, and counted rather than thrown: by this point every type and every record is in,
+      // and refusing the whole restore over one trigger whose type the target already had under another name is
+      // the trade #7032 already declined for the bucket-selection strategy.
+      context.warnings.addAndGet(failures);
+      LogManager.instance().log(this, Level.WARNING,
+          "%d schema member(s) of the export could not be restored: see the entries logged above. The types and the "
+              + "records are unaffected", null, failures);
+    }
+
+    // No saveConfiguration() here (issue #9764): the recording session the restore ran in saves the schema and, under
+    // Raft HA, ships it. A bare save reached this node's schema.json only. The import runs against an open database, so
+    // that session is never the pass-through of a schema still loading, which would save nothing.
+
+    // Counted off the EXPORT rather than off the target's schema: the target's own counts include whatever predated
+    // the import - a function library registered programmatically from native Java code is in every database's
+    // schema and was never part of any export - so reporting them would credit the restore with members it did not
+    // bring. What this line answers is "what did the file carry", with the failures the call above reported.
+    logger.logLine(2, " - Restored schema members: %d trigger(s), %d materialized view(s), %d continuous "
+            + "aggregate(s), %d function library(ies), %d extension(s)%s",
+        triggers, views, aggregates, libraries, extensions,
+        failures > 0 ? " - " + failures + " could not be restored" : "");
+  }
+
+  /**
+   * How many entries the export's schema object carries under {@code member}, or zero when it carries the key with
+   * nothing in it - which is what {@code LocalSchema.toJSON()} writes for a database that has none.
+   */
+  private int exportedMemberCount(final String member) {
+    final JSONObject entries = importedSchema.getJSONObject(member, null);
+    return entries != null ? entries.length() : 0;
+  }
+
+  /**
+   * Restores the constraints the export recorded on a column of a TIMESERIES type, whose property the type's builder already
+   * created without them. Every write path holds a sample to MANDATORY, NOTNULL, MIN, MAX and REGEXP (issue #10238), the samples of
+   * this import included, so dropping them would restore a type that accepts what the source refused. DEFAULT and HIDDEN are refused
+   * on such a column, having no effect on it: one exported from a database written before that rule is dropped with a warning, as
+   * the CUSTOM 'role' above, so the backup still restores.
+   */
+  private void restoreTimeSeriesColumnConstraints(final String typeName, final String propertyName, final Property p,
+      final JSONObject exported) {
+    if (exported.has("readonly"))
+      p.setReadonly(exported.getBoolean("readonly"));
+    if (exported.has("mandatory"))
+      p.setMandatory(exported.getBoolean("mandatory"));
+    if (exported.has("notNull"))
+      p.setNotNull(exported.getBoolean("notNull"));
+    if (exported.has("min"))
+      p.setMin(exported.getString("min"));
+    if (exported.has("max"))
+      p.setMax(exported.getString("max"));
+    if (exported.has("regexp"))
+      p.setRegexp(exported.getString("regexp"));
+    if (exported.has("default") && Property.fillsInAValue(exported.get("default")) || exported.getBoolean("hidden", false))
+      LogManager.instance().log(this, Level.WARNING,
+          "Ignored the DEFAULT/HIDDEN recorded on TIMESERIES property '%s.%s': no write path of a TIMESERIES type fills in a "
+              + "default and every read returns all of its columns", typeName, propertyName);
+  }
+
+  /**
+   * Recreates a TIMESERIES type from its exported schema definition (issue #7032).
+   * <p>
+   * Everything the type's identity depends on comes out of the export: the column list WITH the per-column codec
+   * (which is not re-derivable - see {@link TimeSeriesTypeBuilder#withColumn}), the shard count, the retention and
+   * compaction settings, and the downsampling tiers. What is deliberately NOT carried over is the format versions:
+   * this build writes its own current formats into a type it is creating now, and the exported
+   * {@code sealedFormatVersion}/{@code mutableFormatVersion} describe the pages of the SOURCE database, which the
+   * target does not have.
+   */
+  private DocumentType createTimeSeriesType(final Schema databaseSchema, final String typeName, final JSONObject type) {
+    final TimeSeriesTypeBuilder builder = databaseSchema.buildTimeSeriesType().withName(typeName);
+
+    final JSONArray columns = type.getJSONArray("tsColumns", null);
+    if (columns == null || columns.length() == 0)
+      throw new ImportException("TIMESERIES type '" + typeName + "' carries no column definition in the export");
+
+    for (int i = 0; i < columns.length(); i++) {
+      final JSONObject column = columns.getJSONObject(i);
+      final String columnName = column.getString("name");
+      // The three enums are parsed inside one try: a hand-edited or foreign-tool-generated export reaches them
+      // with a value none of them knows, and the raw IllegalArgumentException they raise names the bad token and
+      // nothing else - not the column it came from, not the type, not even that this was a schema line.
+      try {
+        final Type dataType = Type.getTypeByName(column.getString("dataType"));
+        final ColumnDefinition.ColumnRole role = ColumnDefinition.ColumnRole.valueOf(column.getString("role"));
+        final String compression = column.getString("compression", null);
+        final TimeSeriesCodec codec = compression != null ? TimeSeriesCodec.valueOf(compression) : null;
+        final ColumnDefinition definition = restoredColumn(typeName, columnName, dataType, role, codec);
+        builder.withColumn(definition);
+      } catch (final IllegalArgumentException | NullPointerException e) {
+        throw new ImportException(
+            "Column '" + columnName + "' of TIMESERIES type '" + typeName + "' declares a data type, role or "
+                + "compression this build does not know: " + e.getMessage(), e);
+      }
+    }
+
+    // A type exported before issue #9800 can carry a precision CREATE no longer accepts. The restore keeps it, and
+    // with it the suspension of retention and downsampling that protects data whose unit was never established
+    if (type.has("precision"))
+      builder.withLegacyPrecision(type.getString("precision"));
+    // 0 is the builder's own "use the default" (it resolves to ASYNC_WORKER_THREADS), which is the right answer
+    // for an export written before the count was persisted.
+    builder.withShards(type.getInt("shardCount", 0));
+    builder.withRetention(type.getLong("retentionMs", 0L));
+    builder.withCompactionBucketInterval(type.getLong("compactionBucketIntervalMs", 0L));
+
+    final JSONArray tiers = type.getJSONArray("downsamplingTiers", null);
+    if (tiers != null) {
+      final List<DownsamplingTier> parsed = new ArrayList<>(tiers.length());
+      for (int i = 0; i < tiers.length(); i++) {
+        final JSONObject tier = tiers.getJSONObject(i);
+        parsed.add(new DownsamplingTier(tier.getLong("afterMs"), tier.getLong("granularityMs"),
+            tier.getLong("offsetMs", 0L)));
+      }
+      builder.withDownsamplingTiers(parsed);
+    }
+
+    final TimeSeriesType created = builder.create();
+
+    // The order the type came back in has to be the order the export recorded, because the samples are POSITIONAL
+    // arrays and loadTimeSeriesSamples maps each one onto the type's CURRENT columns (issue #7740). Both creation
+    // paths preserve it: the embedded builder stores the declaration as given, and since issue #7702 the SQL a
+    // REMOTE schema renders can spell an interleaved declaration too - CREATE TIMESERIES TYPE repeats its column
+    // groups instead of having one TAGS slot and one FIELDS slot. So this no longer refuses anything the tree can
+    // produce, and is kept as the check that PROVES it for each restore rather than as a comment claiming it:
+    // importing into shifted columns - which, when the shifted pair happens to share a data type, shows up as
+    // wrong readings months later rather than as an error here - must never be reachable by accident.
+    final List<String> exported = new ArrayList<>(columns.length());
+    for (int i = 0; i < columns.length(); i++)
+      exported.add(columns.getJSONObject(i).getString("name"));
+    final List<String> stored = new ArrayList<>(created.getTsColumns().size());
+    for (final ColumnDefinition col : created.getTsColumns())
+      stored.add(col.getName());
+    if (!exported.equals(stored))
+      throw new ImportException("TIMESERIES type '" + typeName + "' was created with its columns in a different "
+          + "order than the export records - " + stored + " instead of " + exported + " - and its samples are "
+          + "positional, so importing them would put every value in the wrong column. Every creation path in this "
+          + "build preserves the declared order, so this means the export was written by a build whose column "
+          + "order it cannot reproduce; re-export from a type whose columns are declared in the order this one "
+          + "stores them");
+
+    return created;
+  }
+
+  /**
+   * The column a restore builds from an exported one. An export written before issue #9310 can name a codec the storage
+   * layer never honoured or could not run (NONE, a numeric codec on a text column, anything but delta-of-delta on the
+   * TIMESTAMP): {@link TimeSeriesTypeBuilder} now refuses those, and the samples are positional values that do not depend
+   * on the codec, so the column falls back to the default codec for its type and role instead of failing a restore of
+   * data that reads back correctly.
+   */
+  static ColumnDefinition restoredColumn(final String typeName, final String columnName, final Type dataType,
+      final ColumnDefinition.ColumnRole role, final TimeSeriesCodec codec) {
+    if (codec == null)
+      return new ColumnDefinition(columnName, dataType, role);
+    final String refusal = ColumnDefinition.codecRefusal(columnName, dataType, role, codec);
+    if (refusal == null)
+      return new ColumnDefinition(columnName, dataType, role, codec);
+    if (role != ColumnDefinition.ColumnRole.TIMESTAMP)
+      LogManager.instance().log(JsonlImporterFormat.class, Level.WARNING,
+          "Restoring TIMESERIES type '%s' with the default codec for column '%s': %s", typeName, columnName, refusal);
+    return new ColumnDefinition(columnName, dataType, role);
+  }
+
+  /**
+   * Appends one chunk of TIMESERIES samples, as written by {@code JsonlExporterFormat.exportTimeSeries} (issue
+   * #7032). A TimeSeries row has no RID, so there is nothing to remap and nothing to record in
+   * {@code ridIndex}.
+   * <p>
+   * <b>The sample is an ENGINE ROW</b>, not a schema row: position 0 is the timestamp and positions 1..n are
+   * the NON-TIMESTAMP columns in schema order, which is the layout {@code TimeSeriesEngine.forEachRow} hands
+   * the exporter and the layout {@code TimeSeriesEngine.appendBatch} takes back. This used to read the array as
+   * if it followed the schema, taking the timestamp from the TIMESTAMP column's SCHEMA position - the same
+   * array under both readings while that position is 0, and a different one as soon as it is not. Issue #7702
+   * made a later position spellable in {@code CREATE TIMESERIES TYPE}, so an export of such a type either could
+   * not be restored at all (a STRING column before the timestamp raised a bare {@code ClassCastException}) or
+   * was restored with the timestamp and that column's value exchanged (issue #7899).
+   * <p>
+   * No format-version bump comes with the correction, and none is needed: the exporter emits - and always
+   * emitted - the engine layout, so an export written by an earlier build is byte-identical under both
+   * readings for every type whose TIMESTAMP column is first, and no earlier build could export a type whose
+   * TIMESTAMP column is not.
+   * <p>
+   * <b>The values are converted, not trusted</b> (issue #10107). The exporter writes the typed values of its own database, but
+   * a hand-built or third-party file can carry text for an INTEGER, BOOLEAN or DATE tag, and the engine's row source casts
+   * whatever it is given in the middle of the append: the whole chunk was lost and the import aborted without naming the
+   * sample. Every value goes through {@link TimeSeriesStorableRows}, the conversion the line protocol, gRPC and the Prometheus
+   * remote write share: text a column can store is stored as the value it names, and a sample carrying one it cannot is
+   * refused BEFORE anything of its chunk reaches the engine, named as {@code <type>.<column> (tag|field): <reason>}, under the
+   * importer's own row-error policy - the import fails by default, and with {@code -onRowError skip} that sample alone is
+   * dropped and counted in {@code errors} while the others of its chunk are kept.
+   */
+  private void loadTimeSeriesSamples(final DatabaseInternal database, final ImporterContext context,
+      final JSONObject chunk, final boolean skipOnRowError) throws IOException {
+    final String typeName = chunk.getString("t");
+    if (!(database.getSchema().getType(typeName) instanceof LocalTimeSeriesType tsType))
+      throw new ImportException("Type '" + typeName + "' is not a TIMESERIES type, cannot import its samples");
+
+    final TimeSeriesEngine engine = tsType.getEngine();
+    if (engine == null)
+      throw new ImportException("TimeSeries engine for type '" + typeName + "' is not initialized");
+
+    final List<ColumnDefinition> columns = tsType.getTsColumns();
+
+    final JSONArray samples = chunk.getJSONArray("s");
+    final int rows = samples.length();
+
+    // Arity is checked for the WHOLE chunk before a single value is decoded, so a malformed chunk is refused by
+    // the caller's row-error policy (abort or skip) rather than half-applied. A sample SHORTER than the schema
+    // used to fail mid-decode, and a LONGER one was silently truncated to the columns this type declares - which
+    // is the worse of the two, because it discards data without saying so.
+    for (int r = 0; r < rows; r++) {
+      final int arity = samples.getJSONArray(r).length();
+      if (arity != columns.size())
+        throw new ImportException("TIMESERIES sample " + r + " of type '" + typeName + "' has " + arity
+            + " value(s) but the type declares " + columns.size() + " column(s)");
+    }
+
+    // The timestamp is a column like the others (position 0 of the sample - see the engine-row note on this method): converted
+    // through its column, so text of digits or a date is read as the instant it names, and a sample whose timestamp the column
+    // cannot store is refused ALONE, named like any other refused value, instead of taking its chunk with it
+    final ColumnDefinition timestampColumn = timestampColumnOf(columns);
+    final Set<String> unreadable = new LinkedHashSet<>();
+    final long[] timestamps = new long[rows];
+    final int[] sampleOfRow = new int[rows];
+    int kept = 0;
+    for (int r = 0; r < rows; r++) {
+      try {
+        if (!(timestampColumn.storableValue(database, samples.getJSONArray(r).get(0)) instanceof Number timestamp))
+          throw new IllegalArgumentException("The sample has no timestamp");
+        timestamps[kept] = timestamp.longValue();
+        sampleOfRow[kept++] = r;
+      } catch (final IllegalArgumentException e) {
+        if (unreadable.size() < TimeSeriesGateway.MAX_REPORTED_UNREADABLE_VALUES)
+          unreadable.add(typeName + "." + timestampColumn.getName() + " (timestamp): " + e.getMessage());
+      }
+    }
+    final int refusedTimestamps = rows - kept;
+
+    // The values follow the timestamp in non-timestamp schema order, which is the order of the converted grid's columns: the
+    // value column `valueColumn` is at position `valueColumn + 1` of the sample
+    final TimeSeriesStorableRows converted = TimeSeriesStorableRows.convert(database, typeName, tsType, timestamps, kept, false,
+        (row, valueColumn, column) -> decodeSampleValue(samples.getJSONArray(sampleOfRow[row]).get(valueColumn + 1),
+            column.getDataType()), unreadable);
+
+    final int refused = refusedTimestamps + converted.refused();
+    if (refused > 0) {
+      if (!skipOnRowError)
+        throw new ImportException("TIMESERIES type '" + typeName + "': " + refused + " of " + rows + " sample(s) hold "
+            + "a value their column cannot store - " + String.join("; ", unreadable) + ". Nothing of this chunk was imported; fix "
+            + "the source, or import with -onRowError skip to drop those samples and keep the others");
+
+      context.errors.addAndGet(refused);
+      LogManager.instance().log(this, Level.SEVERE,
+          "Skipped %d TIMESERIES sample(s) of type '%s' holding a value their column cannot store: %s", refused, typeName,
+          String.join("; ", unreadable));
+    }
+
+    converted.appendTo(engine);
+    context.createdTimeSeriesSamples.addAndGet(converted.size());
+    timeSeriesSamplesSinceCommit += converted.size();
+  }
+
+  private static ColumnDefinition timestampColumnOf(final List<ColumnDefinition> columns) {
+    for (final ColumnDefinition column : columns)
+      if (column.getRole() == ColumnDefinition.ColumnRole.TIMESTAMP)
+        return column;
+    throw new ImportException("The TIMESERIES type has no TIMESTAMP column");
+  }
+
+  /**
+   * Reverses the exporter's {@link NonFiniteNumbers#encode}: the non-finite doubles travel as string markers
+   * because {@code JSONArray.put(Number)} would otherwise rewrite them to 0, turning "no measurement" into a
+   * measurement of zero. Every other value passes through for {@link TimeSeriesStorableRows} to convert: a
+   * {@link Number} that its column can hold (JSON's widening does no harm), and text a hand-written or foreign-tool
+   * file quoted for a column of another type - a plain number, a boolean, a date - which the column reads as it names
+   * it, or refuses by name when it cannot (issue #10107).
+   */
+  private static Object decodeSampleValue(final Object value, final Type dataType) {
+    if (value instanceof String text && (dataType == Type.DOUBLE || dataType == Type.FLOAT)) {
+      final Double marker = NonFiniteNumbers.decode(text);
+      if (marker != null)
+        return marker;
+    }
+    return value;
+  }
+
+  /**
+   * Recreates an {@code LSM_VECTOR} index from its exported schema definition (issue #5069). Vector indexes need the
+   * full metadata (dimensions, similarity function, HNSW parameters, ...) that {@code getOrCreateTypeIndex} cannot
+   * carry, so they are rebuilt through the dedicated {@link TypeLSMVectorIndexBuilder}. Records imported afterwards
+   * populate the graph incrementally through the index {@code put} hook.
+   */
+  private void loadVectorIndex(final Schema databaseSchema, final String typeName, final String[] fields, final JSONObject idx) {
+    // withPersistedMetadata, not withMetadata: the exported definition is what LSMVectorIndex.toJSON() wrote, so it
+    // carries structural keys (type, bucket, indexName, version, ...) that the METADATA-clause reader rejects as typos,
+    // and it names the metric "similarityFunction" rather than the clause's "similarity" (issue #5639).
+    final TypeLSMVectorIndexBuilder builder = databaseSchema.buildTypeIndex(typeName, fields)
+        .withType(Schema.INDEX_TYPE.LSM_VECTOR)
+        .withLSMVectorType();
+    builder.withPersistedMetadata(idx);
+    builder.withIgnoreIfExists(true);
+    builder.create();
+  }
+
+  /**
+   * Recreates a {@code FULL_TEXT} index from its exported schema definition (issue #5650), mirroring
+   * {@link #loadVectorIndex}. Unlike LSM_VECTOR, the persisted definition of a FULL_TEXT index does carry
+   * {@code unique}/{@code nullStrategy} (see {@code LSMTreeFullTextIndex.toJSON()}), so those are still applied
+   * explicitly; everything else (analyzers, BM25 tuning, per-field boosts) comes back through the dedicated builder.
+   * <p>
+   * {@code withFreshCorpusCounters()} is required here and only here: this index is created empty and then
+   * repopulated by replaying every document afterwards ({@link #loadDocument}/{@link #loadVertex}), so the BM25
+   * corpus counters {@code withPersistedMetadata} just restored - describing the SOURCE database's already-indexed
+   * corpus - must NOT carry through, or every replayed document would double-count on top of them.
+   */
+  private void loadFullTextIndex(final Schema databaseSchema, final String typeName, final String[] fields, final JSONObject idx) {
+    final TypeFullTextIndexBuilder builder = databaseSchema.buildTypeIndex(typeName, fields)
+        .withType(Schema.INDEX_TYPE.FULL_TEXT)
+        .withFullTextType();
+    builder.withUnique(idx.getBoolean("unique"));
+    builder.withNullStrategy(NULL_STRATEGY.valueOf(idx.getString("nullStrategy")));
+    builder.withPersistedMetadata(idx);
+    builder.withFreshCorpusCounters();
+    builder.withIgnoreIfExists(true);
+    builder.create();
+  }
+
+  /**
+   * Recreates an {@code LSM_SPARSE_VECTOR} index from its exported schema definition (issue #5650), mirroring
+   * {@link #loadVectorIndex}. Unlike LSM_VECTOR, the persisted definition of a sparse index does carry
+   * {@code unique}/{@code nullStrategy} (see {@code LSMSparseVectorIndex.toJSON()}), so those are still applied
+   * explicitly; everything else (dimensions, modifier, weightQuantization) comes back through the dedicated builder.
+   */
+  private void loadSparseVectorIndex(final Schema databaseSchema, final String typeName, final String[] fields, final JSONObject idx) {
+    final TypeLSMSparseVectorIndexBuilder builder = databaseSchema.buildTypeIndex(typeName, fields)
+        .withType(Schema.INDEX_TYPE.LSM_SPARSE_VECTOR)
+        .withSparseVectorType();
+    builder.withUnique(idx.getBoolean("unique"));
+    builder.withNullStrategy(NULL_STRATEGY.valueOf(idx.getString("nullStrategy")));
+    builder.withPersistedMetadata(idx);
+    builder.withIgnoreIfExists(true);
+    builder.create();
+  }
+
+  /**
+   * Errors are intentionally NOT caught here (issue #6468): the RID is parsed and validated before {@code save()}
+   * so that a malformed "r" field never leaves an orphaned, ridIndex-less record behind for the caller's per-record
+   * rollback to have to clean up - and any other failure (a bad property value, a missing type, ...) is left to
+   * propagate to {@link #load}'s single, centralized catch, which owns logging, error counting, and the abort/skip
+   * decision for every record kind.
+   */
+  private void loadDocument(DatabaseInternal database,
+      ImporterContext context,
+      JSONObject document) {
+    var properties = document.getJSONObject("p");
+    var oldRid = new RID(document.getString("r"));
+    var imported = database.newDocument(document.getString("t"));
+    var unresolvedLinks = loadProperties(database, imported, properties, document.getJSONObject(ValueTypeHints.KEY, null));
+    saveReadRecord(imported, unresolvedLinks);
+    ridIndex.put(oldRid, imported.getIdentity());
+    if (!unresolvedLinks.isEmpty())
+      pendingLinkReconciliation.put(imported.getIdentity(), unresolvedLinks);
+    context.createdDocuments.incrementAndGet();
+  }
+
+  /**
+   * See {@link #loadDocument}: same reasoning, same RID-before-save ordering.
+   */
+  private void loadVertex(DatabaseInternal database,
+      ImporterContext context,
+      JSONObject vertex) {
+    var properties = vertex.getJSONObject("p");
+    var oldRid = new RID(vertex.getString("r"));
+    var imported = database.newVertex(vertex.getString("t"));
+    var unresolvedLinks = loadProperties(database, imported, properties, vertex.getJSONObject(ValueTypeHints.KEY, null));
+    saveReadRecord(imported, unresolvedLinks);
+    ridIndex.put(oldRid, imported.getIdentity());
+    if (!unresolvedLinks.isEmpty())
+      pendingLinkReconciliation.put(imported.getIdentity(), unresolvedLinks);
+    context.createdVertices.incrementAndGet();
+  }
+
+  /**
+   * Saves a record read from the file. One that holds a link to a record the file has not reached yet (a forward reference, see
+   * {@link #pendingLinkReconciliation}) is saved with the check of the link's target type suspended: the link still holds the
+   * identity the target had in the SOURCE database, which in this one names a record of another type - or none - so the check would
+   * refuse every restore of a {@code LINK OF T}, {@code LIST OF T} or {@code MAP OF T} that points at a record exported later, and
+   * the exporter writes every vertex before every document. Nothing else is relaxed, and the check is not dropped:
+   * {@link #reconcileUnresolvedLinks} saves the record again with the real link, and that save validates all of it (issue #10483).
+   */
+  private static void saveReadRecord(final MutableDocument imported, final List<PendingLink> unresolvedLinks) {
+    if (unresolvedLinks.isEmpty()) {
+      imported.save();
+      return;
+    }
+    try (final LinkTargetTypeDeferral ignored = DocumentValidator.deferLinkTargetTypeChecks()) {
+      imported.save();
+    }
+  }
+
+  /**
+   * See {@link #loadDocument}: errors, including an unresolved out/in vertex, propagate to {@link #load}'s
+   * centralized catch rather than being handled here.
+   */
+  private void loadEdge(DatabaseInternal database, ImporterContext context, JSONObject edge) {
+    var properties = edge.getJSONObject("p");
+    var edgeType = edge.getString("t");
+
+    var out = new RID(edge.getString("o"));
+    var newOut = ridIndex.get(out);
+    if (newOut == null)
+      throw new ImportException("Out vertex not found: " + out);
+
+    var in = new RID(edge.getString("i"));
+    var newIn = ridIndex.get(in);
+    if (newIn == null)
+      throw new ImportException("In vertex not found: " + in);
+
+    var sourceVertex = (Vertex) database.lookupByRID(newOut, false);
+
+    final boolean lightweight = database.getSchema().getType(edgeType) instanceof EdgeType type && type.isLightweight();
+    final List<PendingLink> unresolvedLinks = new ArrayList<>(0);
+    final boolean endpointWaitsForALink =
+        !pendingLinkReconciliation.isEmpty() && (pendingLinkReconciliation.containsKey(newOut) || pendingLinkReconciliation.containsKey(newIn));
+    final MutableEdge imported = createEdgeWithProperties(database, sourceVertex, edgeType, newIn, lightweight, endpointWaitsForALink,
+        properties, edge.getJSONObject(ValueTypeHints.KEY, null), unresolvedLinks);
+    if (imported == null)
+      throw RecordVetoedException.ofCreateEdge(edgeType, sourceVertex, newIn);
+
+    // An edge created while one of its vertices waited for a link had the check of its own links suspended too: it is validated again
+    // by the reconciliation even when every one of its links resolved (an empty list), or a resolved link to the wrong type is stored
+    if (!lightweight && (!unresolvedLinks.isEmpty() || endpointWaitsForALink && properties.length() > 0))
+      pendingLinkReconciliation.put(imported.getIdentity(), unresolvedLinks);
+
+    context.createdEdges.incrementAndGet();
+  }
+
+  /**
+   * Creates the edge WITH its properties, not empty and given them by a second save: the creation validates the record, so an edge type
+   * with a MANDATORY property refused every edge, and a READONLY one refused the second save as an alteration (issue #10483). A
+   * lightweight edge has no record: it is connected by the creation, carries no properties, and rejects fromMap()/save() by design.
+   * <p>
+   * The check of the target type of a link is suspended in two cases, and validated again by {@link #reconcileUnresolvedLinks}:
+   * connecting the edge updates the records of its two vertices (their edge lists), and an update validates the whole record, so a
+   * vertex that still waits for the target of one of its links (see {@link #saveReadRecord}) would be refused for it
+   * ({@code endpointWaitsForALink}); and the edge's own links, when one waits for its target.
+   *
+   * @param unresolvedLinks receives the links of the edge that wait for their target
+   *
+   * @return the edge, or null when a before-create listener vetoed it
+   */
+  private MutableEdge createEdgeWithProperties(final DatabaseInternal database, final Vertex sourceVertex, final String edgeType,
+      final RID newIn, final boolean lightweight, final boolean endpointWaitsForALink, final JSONObject properties,
+      final JSONObject hints, final List<PendingLink> unresolvedLinks) {
+    final LinkTargetTypeDeferral[] ownLinksDeferral = new LinkTargetTypeDeferral[1];
+    try (final LinkTargetTypeDeferral ignored = endpointWaitsForALink ? DocumentValidator.deferLinkTargetTypeChecks() : null) {
+      return database.getGraphEngine().newEdgeInitializedReportingVeto(sourceVertex, edgeType, newIn, lightweight ?
+          null :
+          newEdge -> {
+            unresolvedLinks.addAll(loadProperties(database, newEdge, properties, hints));
+            // The creation saves the edge right after this, on this thread (the initializer runs inside the call, never later or
+            // elsewhere), so the scope opened here is the one the save runs in and the finally below closes
+            if (!unresolvedLinks.isEmpty())
+              ownLinksDeferral[0] = DocumentValidator.deferLinkTargetTypeChecks();
+          });
+    } finally {
+      if (ownLinksDeferral[0] != null)
+        ownLinksDeferral[0].close();
+    }
+  }
+
+  @Override
+  public SourceSchema analyze(EntityType entityType,
+      Parser parser,
+      ImporterSettings settings,
+      AnalyzedSchema analyzedSchema) throws IOException {
+
+    return new SourceSchema(this, parser.getSource(), analyzedSchema);
+
+  }
+
+  @Override
+  public String getFormat() {
+    return "JSONL";
+  }
+
+  // utility methods from JsonSerializer
+
+  /**
+   * Loads a record's properties and, before they are written, remaps any LINK / LIST-of-LINK / MAP-of-LINK value
+   * from the source RID the exporter emitted to the RID the referenced record was actually recreated at (issue
+   * #6460). Without this, edges are healed through {@code ridIndex} on the endpoint paths ({@link #loadEdge}) but a
+   * regular LINK-typed property was passed through untouched, so after import it silently pointed at the source
+   * database's RID - now a different, unrelated record, or none.
+   *
+   * A value the type tree ({@link ValueTypeHints}) names is read through it, an undeclared link included, which is remapped
+   * the same way at any depth of the value (issue #10201).
+   *
+   * @return every link value that could not be resolved yet because it references a record not imported so far (a forward
+   * reference), with its position in the record; empty when every link resolved immediately. The caller is expected to
+   * remember these against the record's own (new) identity so {@link #reconcileUnresolvedLinks} can revisit them once every
+   * RID mapping is known.
+   */
+  private List<PendingLink> loadProperties(final DatabaseInternal database, final MutableDocument imported,
+      final JSONObject properties, final JSONObject hints) {
+    final Map<String, Object> json2map = json2map(database, properties, hints);
+    restoreNumberFidelity(imported.getType(), properties, json2map);
+    final List<PendingLink> unresolved = remapLinkProperties(imported.getType(), json2map, hints);
+    imported.fromMap(json2map);
+    return unresolved;
+  }
+
+  /**
+   * Undoes what the generic JSON parse does to numbers on the record path (issue #8871), driven by the declared
+   * property types: FLOAT/DOUBLE values exported as the {@link NonFiniteNumbers} markers ("PosInfinity", "NegInfinity")
+   * are decoded back (scalar, LIST OF or MAP OF FLOAT/DOUBLE), and DECIMAL values (scalar, LIST OF or MAP OF DECIMAL) are
+   * re-read from their JSON text instead of the double the parse produced, which dropped every digit past the 17th. A
+   * property with no declared type is left as it is: there is no schema to say that a marker string is a number.
+   * <p>
+   * A LIST OF / MAP OF DATE or BINARY is read from the type tree when the file has one; the same pass restores the elements of
+   * a file written before the tree covered them ({@link #restoreElement}).
+   */
+  private static void restoreNumberFidelity(final DocumentType type, final JSONObject json, final Map<String, Object> map) {
+    if (type == null)
+      return;
+
+    for (final Map.Entry<String, Object> entry : map.entrySet()) {
+      final Property property = type.getPolymorphicPropertyIfExists(entry.getKey());
+      if (property == null || entry.getValue() == null)
+        continue;
+
+      final Type propertyType = property.getType();
+      if (propertyType == Type.FLOAT || propertyType == Type.DOUBLE) {
+        if (entry.getValue() instanceof String text) {
+          final Double marker = NonFiniteNumbers.decode(text);
+          if (marker != null)
+            entry.setValue(marker);
+        }
+      } else if (propertyType == Type.DECIMAL) {
+        if (entry.getValue() instanceof Number)
+          entry.setValue(json.getBigDecimal(entry.getKey()));
+      } else if (propertyType == Type.LIST && entry.getValue() instanceof List<?> list) {
+        // json2map built a fresh mutable ArrayList, so the items are replaced in place and nothing is allocated
+        @SuppressWarnings("unchecked") final List<Object> items = (List<Object>) list;
+        final Type elementType = restoredElementType(property);
+        if (elementType == Type.DECIMAL) {
+          final JSONArray array = json.getJSONArray(entry.getKey());
+          for (int i = 0; i < items.size(); ++i)
+            if (items.get(i) instanceof Number)
+              items.set(i, array.getBigDecimal(i));
+        } else if (elementType != null)
+          for (int i = 0; i < items.size(); ++i)
+            items.set(i, restoreElement(elementType, items.get(i)));
+      } else if (propertyType == Type.MAP && entry.getValue() instanceof Map<?, ?> container) {
+        // the same restoration as the LIST above, for the same element types: a MAP OF is not a second-class container (issue #10391)
+        @SuppressWarnings("unchecked") final Map<String, Object> values = (Map<String, Object>) container;
+        final Type elementType = restoredElementType(property);
+        if (elementType == Type.DECIMAL) {
+          final JSONObject object = json.getJSONObject(entry.getKey());
+          for (final Map.Entry<String, Object> mapEntry : values.entrySet())
+            if (mapEntry.getValue() instanceof Number)
+              mapEntry.setValue(object.getBigDecimal(mapEntry.getKey()));
+        } else if (elementType != null)
+          for (final Map.Entry<String, Object> mapEntry : values.entrySet())
+            mapEntry.setValue(restoreElement(elementType, mapEntry.getValue()));
+      }
+    }
+  }
+
+  /**
+   * The element type of a {@code LIST OF} / {@code MAP OF} property when the elements may need restoring from the JSON the
+   * generic parse produced, {@code null} for the element types that never do (so a list of strings or longs is not walked).
+   */
+  private static Type restoredElementType(final Property property) {
+    final String ofType = property.getOfType();
+    if (ofType == null)
+      return null;
+    final Type elementType = Type.getTypeByName(ofType);
+    if (elementType == null)
+      return null;
+    return switch (elementType) {
+      case DECIMAL, DOUBLE, FLOAT, DATE, BINARY -> elementType;
+      default -> null;
+    };
+  }
+
+  /**
+   * One element of a declared container, restored from what the generic parse made of it:
+   * <ul>
+   *   <li>FLOAT/DOUBLE: the {@link NonFiniteNumbers} marker string is the number it stands for;</li>
+   *   <li>DATE: an export written before the type tree covered a DATE inside a container holds the serializer's epoch
+   *   MILLISECONDS at UTC midnight, where the scalar the declaration reads is an epoch DAY. The tree now writes the date as text,
+   *   so a number can only be one of those files (issue #10391);</li>
+   *   <li>BINARY: an export of the same age holds the bytes as a JSON array, never converted back.</li>
+   * </ul>
+   * Returns {@code item} itself when there is nothing to restore.
+   */
+  private static Object restoreElement(final Type elementType, final Object item) {
+    switch (elementType) {
+    case FLOAT, DOUBLE -> {
+      if (item instanceof String text) {
+        final Double marker = NonFiniteNumbers.decode(text);
+        if (marker != null)
+          return marker;
+      }
+    }
+    case DATE -> {
+      if (item instanceof Number millis)
+        return Instant.ofEpochMilli(millis.longValue()).atZone(ZoneOffset.UTC).toLocalDate();
+    }
+    case BINARY -> {
+      if (item instanceof List<?> bytes) {
+        final byte[] result = new byte[bytes.size()];
+        for (int i = 0; i < result.length; ++i)
+          if (bytes.get(i) instanceof Number number)
+            result[i] = number.byteValue();
+          else
+            return item;
+        return result;
+      }
+    }
+    default -> {
+    }
+    }
+    return item;
+  }
+
+  /**
+   * Remaps every LINK-typed value in {@code properties} in place, consulting {@code ridIndex} for the schema-declared
+   * LINK properties of {@code type} (scalar LINK, and LIST/MAP declared {@code OF LINK}). A value that {@code
+   * ridIndex} does not (yet) know about is left untouched and returned with its position in the record.
+   * <p>
+   * An undeclared property is inspected only when the type tree names it: without a declared type or a type tree there is
+   * no reliable way to tell a LINK string ("#12:34") apart from an ordinary string that merely looks like one, while a
+   * value the tree reads as a link is a RID at any depth (issue #10201).
+   */
+  private List<PendingLink> remapLinkProperties(final DocumentType type, final Map<String, Object> properties,
+      final JSONObject hints) {
+    if (properties.isEmpty())
+      return List.of();
+
+    final List<PendingLink> unresolved = new ArrayList<>(0);
+    final List<Object> path = new ArrayList<>();
+
+    for (final Map.Entry<String, Object> entry : properties.entrySet()) {
+      final Object value = entry.getValue();
+      if (value == null)
+        continue;
+
+      final String name = entry.getKey();
+      final Property property = type != null ? type.getPolymorphicPropertyIfExists(name) : null;
+      final Type propertyType = property != null ? property.getType() : null;
+
+      if (propertyType == Type.LINK)
+        entry.setValue(remapLinkValue(value, name, new Object[0], unresolved));
+      else if (propertyType == Type.LIST && "LINK".equalsIgnoreCase(property.getOfType()) && value instanceof List<?> list) {
+        final List<Object> remapped = new ArrayList<>(list.size());
+        for (final Object item : list)
+          remapped.add(remapLinkValue(item, name, new Object[] { remapped.size() }, unresolved));
+        entry.setValue(remapped);
+      } else if (propertyType == Type.MAP && "LINK".equalsIgnoreCase(property.getOfType()) && value instanceof Map<?, ?> valueMap) {
+        final Map<Object, Object> remapped = new HashMap<>();
+        for (final Map.Entry<?, ?> mapEntry : valueMap.entrySet())
+          remapped.put(mapEntry.getKey(),
+              remapLinkValue(mapEntry.getValue(), name, new Object[] { mapEntry.getKey() }, unresolved));
+        entry.setValue(remapped);
+      } else if (hints != null && hints.has(name))
+        // AN UNDECLARED LINK, AT ANY DEPTH: THE TYPE TREE MADE IT A RID, SO IT IS ONE (issue #10201)
+        entry.setValue(remapRids(value, name, path, unresolved));
+    }
+
+    return unresolved.isEmpty() ? List.of() : unresolved;
+  }
+
+  /**
+   * Remaps, in place, every RID inside {@code value} - a value the type tree decoded, so its lists, maps and embedded
+   * documents are this import's own mutable instances - and records the ones not resolvable yet with their path.
+   */
+  private Object remapRids(final Object value, final String property, final List<Object> path,
+      final List<PendingLink> unresolved) {
+    if (value instanceof RID rid) {
+      final RID newRid = ridIndex.get(rid);
+      if (newRid != null)
+        return newRid;
+      unresolved.add(new PendingLink(property, path.toArray(), rid));
+      return value;
+    }
+
+    if (value instanceof List<?> list) {
+      @SuppressWarnings("unchecked")
+      final List<Object> items = (List<Object>) list;
+      for (int i = 0; i < items.size(); i++) {
+        path.add(i);
+        items.set(i, remapRids(items.get(i), property, path, unresolved));
+        path.removeLast();
+      }
+    } else if (value instanceof Map<?, ?> map) {
+      @SuppressWarnings("unchecked")
+      final Map<Object, Object> entries = (Map<Object, Object>) map;
+      for (final Map.Entry<Object, Object> entry : entries.entrySet()) {
+        path.add(entry.getKey());
+        entry.setValue(remapRids(entry.getValue(), property, path, unresolved));
+        path.removeLast();
+      }
+    } else if (value instanceof MutableDocument document && document.getIdentity() == null) {
+      for (final String name : new ArrayList<>(document.getPropertyNames())) {
+        path.add(name);
+        document.set(name, remapRids(document.get(name), property, path, unresolved));
+        path.removeLast();
+      }
+    }
+    return value;
+  }
+
+  /**
+   * Resolves a single LINK value (the exported source RID, as a String) to the RID the referenced record was
+   * actually recreated at. If {@code ridIndex} has no mapping yet for it - the referenced record has not been
+   * imported so far - its OLD/source RID is recorded into {@code unresolved} and the original value is returned
+   * unchanged, to be revisited by {@link #reconcileUnresolvedLinks}.
+   */
+  private Object remapLinkValue(final Object value, final String property, final Object[] path,
+      final List<PendingLink> unresolved) {
+    final RID oldRid;
+    if (value instanceof RID rid)
+      // A link the type tree decoded is a RID already, whatever the declaration says: a MAP OF LINK with the key "t" is read through
+      // a tree, and was left on its source RID because only a String was mapped (issue #10483)
+      oldRid = rid;
+    else if (value instanceof String string)
+      try {
+        oldRid = new RID(string);
+      } catch (final Exception e) {
+        // Not a RID-shaped string. Schema says this is a LINK, but the data disagrees - leave it for the normal
+        // property conversion/validation path to deal with rather than silently swallowing it here.
+        return value;
+      }
+    else
+      return value;
+
+    final RID newRid = ridIndex.get(oldRid);
+    if (newRid != null)
+      return value instanceof RID ? newRid : newRid.toString();
+
+    unresolved.add(new PendingLink(property, path, oldRid));
+    return value;
+  }
+
+  /**
+   * Revisits every record that {@link #loadProperties} could not fully resolve LINK values for on first pass (a
+   * forward reference to a record imported later in the source stream), now that the whole file has been read and
+   * every old-to-new RID mapping is known. A link still unresolved after this (the referenced record was never imported
+   * at all - excluded from the export, or a genuinely dangling link in the source database) is set to null, or dropped
+   * from a {@code LIST OF} / {@code MAP OF} that holds no null, and counted in {@code danglingLinks}: left on its source
+   * RID, it named whatever record of THIS database the import placed there (issue #10201).
+   * <p>
+   * <b>Known limitation:</b> until this method runs, an unresolved forward-reference LINK value sits in the record
+   * as the raw <i>source</i>-database RID (see {@link #remapLinkValue}) rather than a null or otherwise-neutral
+   * placeholder. If that property backs a UNIQUE index, this transient value can coincidentally collide with
+   * another record's already-resolved value in the <i>target</i> database, raising a {@code DuplicateKeyException}
+   * for data that would otherwise import cleanly. Accepted as a known limitation for now rather than fixed, since
+   * closing it properly (a null placeholder, a pre-scan of forward references, or documenting it permanently) is a
+   * design choice, not a mechanical patch - see PR #6654's "Review follow-ups" for the options considered.
+   * <p>
+   * A failure reconciling one record (including the {@code DuplicateKeyException} above) is handled exactly like a
+   * per-record failure in the main import loop (issue #6468, {@link #load}): logged, counted into
+   * {@code context.errors}, and either aborted via {@link ImportException} or skipped per {@code skipOnRowError},
+   * rather than propagating raw and uncounted past this method.
+   */
+  private void reconcileUnresolvedLinks(final DatabaseInternal database, final ImporterContext context, final boolean skipOnRowError,
+      final boolean ownsTransaction) {
+    if (pendingLinkReconciliation.isEmpty())
+      return;
+
+    final long danglingBefore = context.danglingLinks.get();
+    int reconciled = 0;
+    for (final Map.Entry<RID, List<PendingLink>> entry : pendingLinkReconciliation.entrySet()) {
+      try {
+        final Record record = database.lookupByRID(entry.getKey(), true);
+        if (!(record instanceof Document document))
+          continue;
+
+        final MutableDocument mutable = document.modify();
+        // The references are rewritten from this very record's reloaded content: no stale-read refusal (#8610)
+        mutable.clearBasedOnStaleRead();
+        boolean changed = false;
+
+        // HIGHEST LIST POSITION FIRST: AN ELEMENT REMOVED FROM A TYPED LIST SHIFTS ONLY THE ONES AFTER IT
+        final List<PendingLink> links = new ArrayList<>(entry.getValue());
+        links.sort(JsonlImporterFormat::reconciliationOrder);
+
+        final DocumentType type = document.getType();
+        for (final PendingLink link : links) {
+          // Null when the target is not in the export: deleted before it was taken, or left out of it. Its old RID names
+          // another record of this database, or none, so it is cleared rather than kept (issue #10201)
+          final RID newRid = ridIndex.get(link.oldRid());
+          final boolean[] replaced = { false };
+          final Object current = mutable.get(link.property());
+          // A LIST OF or MAP OF holds no null element: one whose target is missing is removed from it instead
+          final Property property = type.getPolymorphicPropertyIfExists(link.property());
+          final boolean removeIfMissing = link.path().length == 1 && property != null && property.getOfType() != null
+              && (property.getType() == Type.LIST || property.getType() == Type.MAP);
+          final Object updated = replaceAt(current, link.path(), 0, link.oldRid(), newRid, removeIfMissing, replaced);
+          if (!replaced[0])
+            continue;
+
+          mutable.set(link.property(), updated);
+          changed = true;
+          if (newRid == null) {
+            context.danglingLinks.incrementAndGet();
+            LogManager.instance().log(this, Level.FINE, "Record %s: the link %s in property '%s' points to a record that is not in the "
+                + "export, it is set to null", null, entry.getKey(), link.oldRid(), link.property());
+          }
+        }
+
+        // The record was saved with the check of its links' target types suspended (see saveReadRecord): this is where it is made.
+        // A save validates the whole record; a record none of whose links was found to replace is validated as it stands. That is one
+        // more validation for each record that waited for a link, and only for those: the price of keeping the check on a big restore
+        if (changed)
+          mutable.save();
+        else
+          mutable.validate();
+      } catch (final Exception e) {
+        // Same per-record failure handling as the main import loop (issue #6468): logged, counted, and either aborts the
+        // whole import or is skipped per -onRowError, exactly like any other record failure, instead of propagating raw and
+        // uncounted. A link to a record missing from the export fails here too when its property is MANDATORY or NOT NULL.
+        LogManager.instance().log(this, Level.SEVERE, "Error on reconciling forward-referenced LINK propert(y/ies) for record '%s'", e, entry.getKey());
+        context.errors.incrementAndGet();
+        if (!skipOnRowError)
+          throw new ImportException("Error on reconciling forward-referenced LINK properties for record " + entry.getKey(), e);
+
+        if (database.isTransactionActive())
+          database.rollback();
+        database.begin();
+        continue;
+      }
+
+      // Mirrors the periodic commit granularity of the main import loop (see load()): without this, every record
+      // touched here rides in the single transaction still open when the main loop finished, on top of the batches
+      // already committed for the initial load, producing one very large WAL transaction for a restore with many
+      // forward-referencing LINK properties. Skip mode commits every record individually, same reasoning as the
+      // main loop: a failed record's rollback must never discard an earlier, already-reconciled one riding in the
+      // same batch. Same ownsTransaction gate as load()'s own periodic commit, and for the same
+      // reason (issue #6561): skip mode never reaches here when the caller owns the transaction (rejected eagerly
+      // in load()), and the default mode must not commit a transaction it doesn't own either.
+      if (ownsTransaction && (skipOnRowError || ++reconciled % 1000 == 0)) {
+        database.commit();
+        database.begin();
+      }
+    }
+
+    final long dangling = context.danglingLinks.get() - danglingBefore;
+    if (dangling > 0) {
+      context.warnings.incrementAndGet();
+      LogManager.instance().log(this, Level.WARNING,
+          "%d link(s) point to records that are not in the export (deleted before it was taken, or excluded from it): they are "
+              + "imported as null", null, dangling);
+    }
+
+    pendingLinkReconciliation.clear();
+  }
+
+  /**
+   * A total order over the pending links of one record: by property, then the ones whose path starts with a list position by
+   * that position, highest first, then every other one. Only the relative order of the positions in one list matters, but a
+   * comparator that answered "equal" across kinds would not be transitive, which List.sort() may refuse.
+   */
+  private static int reconciliationOrder(final PendingLink a, final PendingLink b) {
+    final int byProperty = a.property().compareTo(b.property());
+    if (byProperty != 0)
+      return byProperty;
+    final Integer x = a.path().length > 0 && a.path()[0] instanceof Integer i ? i : null;
+    final Integer y = b.path().length > 0 && b.path()[0] instanceof Integer i ? i : null;
+    if (x != null && y != null)
+      return Integer.compare(y, x);
+    if (x != null)
+      return -1;
+    return y != null ? 1 : 0;
+  }
+
+  /**
+   * {@code current} with the element at {@code path} (from position {@code depth}) replaced by {@code replacement}, when it
+   * still holds {@code expected}. Containers are copied rather than changed, since a value read from a record is not
+   * necessarily mutable; an embedded document is modified through its owner.
+   */
+  private static Object replaceAt(final Object current, final Object[] path, final int depth, final RID expected,
+      final RID replacement, final boolean removeIfMissing, final boolean[] replaced) {
+    if (depth == path.length) {
+      if (current instanceof Identifiable identifiable && expected.equals(identifiable.getIdentity())) {
+        replaced[0] = true;
+        return replacement;
+      }
+      return current;
+    }
+
+    // THE ELEMENT ITSELF, IN A CONTAINER THAT CANNOT HOLD A NULL
+    final boolean removeHere = removeIfMissing && replacement == null && depth == path.length - 1;
+
+    final Object step = path[depth];
+    if (current instanceof List<?> list && step instanceof Integer index && index < list.size()) {
+      final List<Object> copy = new ArrayList<>(list);
+      final Object element = replaceAt(list.get(index), path, depth + 1, expected, replacement, removeIfMissing, replaced);
+      if (removeHere && replaced[0])
+        copy.remove((int) index);
+      else
+        copy.set(index, element);
+      return copy;
+    }
+    if (current instanceof Map<?, ?> map && map.containsKey(step)) {
+      final Map<Object, Object> copy = new LinkedHashMap<>(map);
+      final Object element = replaceAt(map.get(step), path, depth + 1, expected, replacement, removeIfMissing, replaced);
+      if (removeHere && replaced[0])
+        copy.remove(step);
+      else
+        copy.put(step, element);
+      return copy;
+    }
+    if ((current instanceof ImmutableEmbeddedDocument || current instanceof MutableEmbeddedDocument) && step instanceof String name) {
+      final MutableEmbeddedDocument mutable = current instanceof ImmutableEmbeddedDocument immutable ?
+          immutable.modify() :
+          (MutableEmbeddedDocument) current;
+      mutable.set(name, replaceAt(mutable.get(name), path, depth + 1, expected, replacement, removeIfMissing, replaced));
+      return mutable;
+    }
+    return current;
+  }
+
+  private Map<String, Object> json2map(final DatabaseInternal database, final JSONObject json, final JSONObject hints) {
+    final Map<String, Object> map = new HashMap<>();
+    for (final String k : json.keySet()) {
+      // A VALUE THE TYPE TREE NAMES IS READ THROUGH IT (issue #10201), ANY OTHER AS A FILE WITHOUT ONE IS
+      final Object hint = hints != null ? hints.opt(k) : null;
+      final Object value = hint != null ?
+          ValueTypeHints.decode(database, json.get(k), hint, v -> convertFromJSONType(database, v)) :
+          convertFromJSONType(database, json.get(k));
+      map.put(k, value);
+    }
+    return map;
+  }
+
+  private Object convertFromJSONType(DatabaseInternal database, Object value) {
+    if (value instanceof JSONObject json) {
+      if (json.has("t")) {
+        String embeddedTypeName = json.getString("t");
+
+        final DocumentType type = database.getSchema().getType(embeddedTypeName);
+
+        if (type instanceof LocalVertexType) {
+          final MutableVertex v = database.newVertex(embeddedTypeName);
+          v.fromJSON((JSONObject) value);
+          value = v;
+        } else if (type != null) {
+          final MutableEmbeddedDocument embeddedDocument = ((DatabaseInternal) database).newEmbeddedDocument(null,
+              embeddedTypeName);
+          embeddedDocument.fromJSON(((JSONObject) value).getJSONObject("p"));
+          value = embeddedDocument;
+        }
+      } else {
+        final Map<String, Object> map = new HashMap<>();
+        for (final String k : json.keySet()) {
+          final Object v = convertFromJSONType(database, json.get(k));
+          map.put(k, v);
+        }
+        value = map;
+      }
+    } else if (value instanceof JSONArray array) {
+      final List<Object> list = new ArrayList<>();
+      for (int i = 0; i < array.length(); ++i)
+        list.add(convertFromJSONType(database, array.get(i)));
+      value = list;
+    }
+
+    return value;
+  }
+
+}

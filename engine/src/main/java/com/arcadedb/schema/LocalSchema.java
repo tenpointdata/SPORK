@@ -72,8 +72,7 @@ import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
 import com.arcadedb.index.geospatial.LSMTreeGeoIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
-import com.arcadedb.index.ivfvector.IVFCentroidComponent;
-import com.arcadedb.index.ivfvector.IVFPostingComponent;
+import com.arcadedb.index.ivfvector.IVFPostingsComponent;
 import com.arcadedb.index.ivfvector.LSMIVFVectorIndex;
 import com.arcadedb.index.sparsevector.LSMSparseVectorIndex;
 import com.arcadedb.index.sparsevector.SparseSegmentComponent;
@@ -553,8 +552,7 @@ public class LocalSchema implements Schema {
     componentFactory.registerComponent(LSMVectorIndex.FILE_EXT, new LSMVectorIndex.PaginatedComponentFactoryHandlerUnique());
     componentFactory.registerComponent(SparseSegmentComponent.FILE_EXT,
         new SparseSegmentComponent.PaginatedComponentFactoryHandler());
-    componentFactory.registerComponent(IVFCentroidComponent.FILE_EXT, new IVFCentroidComponent.PaginatedComponentFactoryHandler());
-    componentFactory.registerComponent(IVFPostingComponent.FILE_EXT, new IVFPostingComponent.PaginatedComponentFactoryHandler());
+    componentFactory.registerComponent(IVFPostingsComponent.FILE_EXT, new IVFPostingsComponent.PaginatedComponentFactoryHandler());
     componentFactory.registerComponent(TimeSeriesBucket.BUCKET_EXT, new TimeSeriesBucket.PaginatedComponentFactoryHandler());
     componentFactory.registerComponent(TimeSeriesTagDictionary.DICT_EXT,
         new TimeSeriesTagDictionary.PaginatedComponentFactoryHandler());
@@ -989,6 +987,11 @@ public class LocalSchema implements Schema {
     // do it while this publication still holds the window open
     if (namesToWarm != null)
       requestWarmUpOf(namesToWarm, warmUpDelayMs);
+
+    // The full-text indexes this publication created ask for their block-max sidecar, which the instances it retired can no
+    // longer write (an HA follower reloads for every compaction it applies). After the window closes, for the warm-up's reason
+    if (previousIndexes != null)
+      LSMTreeFullTextIndex.afterSchemaReload(database, previousIndexes, indexMap.values());
   }
 
   /**
@@ -1540,6 +1543,11 @@ public class LocalSchema implements Schema {
             .log(this, Level.WARNING, "Error on dropping orphan compacted index file '%s'", e, compacted.getName());
       }
     }
+  }
+
+  /** Whether a schema load deferred indexes whose headers were missing. */
+  public boolean hasUnavailableIndexes() {
+    return !unavailableIndexDefinitions.isEmpty();
   }
 
   /**
@@ -4092,6 +4100,7 @@ public class LocalSchema implements Schema {
         type.custom = schemaType.has("custom") ?
             Collections.unmodifiableMap(new HashMap<>(schemaType.getJSONObject("custom").toMap())) :
             Collections.emptyMap();
+        type.versioned = schemaType.getBoolean("versioned", false);
       }
 
       // CREATE THE PROPERTIES AFTER ALL THE TYPES HAVE BEEN CREATED TO FIND ALL THE REFERENCES LINKED WITH `TO`
