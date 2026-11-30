@@ -1,0 +1,808 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.index.hash;
+
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseRID;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.database.TransactionIndexContext;
+import com.arcadedb.engine.ComponentFactory;
+import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.PaginatedComponent;
+import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.SchemaException;
+import com.arcadedb.index.EmptyIndexCursor;
+import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.IndexCursorEntry;
+import com.arcadedb.index.IndexException;
+import com.arcadedb.index.IndexFactoryHandler;
+import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.PendingIndexRemovals;
+import com.arcadedb.index.TempIndexCursor;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.IndexBuilder;
+import com.arcadedb.schema.IndexMetadata;
+import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
+import com.arcadedb.serializer.BinaryComparator;
+import com.arcadedb.serializer.BinaryTypes;
+import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.RWLockContext;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Level;
+
+/**
+ * Extendible hash index for O(1) equality lookups.
+ * <p>
+ * Does NOT support ordered iteration / range queries.
+ * Backed by {@link HashIndexBucket} which manages the actual paginated file.
+ */
+public class HashIndex implements IndexInternal {
+  private static final IndexCursor EMPTY_CURSOR = new EmptyIndexCursor();
+
+  private final String                        name;
+  // SPORK S17: striped per thread and non-fair. Every lookup takes the read lock, and the writers are rare (close, drop): one
+  // fair single-stripe lock made 32 hydrate threads on one index queue on one lock word, the lock bounding the warm lookup rate.
+  // At most RWLockContext.MAX_INDEX_STRIPES stripes: one such lock exists per index object of every open database
+  private final RWLockContext                  lock   = new RWLockContext(RWLockContext.indexStripeCount(), false);
+  protected final AtomicReference<INDEX_STATUS> status = new AtomicReference<>(INDEX_STATUS.AVAILABLE);
+  private TypeIndex                            typeIndex;
+  private boolean                              valid  = true;
+  private IndexMetadata                        metadata;
+  protected HashIndexBucket                    bucket;
+  // CI collation flags per key component, mirrored from `metadata` - see #7766. `LSMTreeIndexAbstract` keeps the
+  // same kind of array for the same reason: HashIndexBucket has no collation concept of its own, so folding must
+  // happen here, in convertKeys(), on both the write and the lookup side.
+  private boolean[]                            caseInsensitiveKeys;
+
+  // ─── FACTORY HANDLERS ────────────────────────────────────
+
+  public static class HashIndexFactoryHandler implements IndexFactoryHandler {
+    // Layout version given to the files created from now on. Always the current one; the tests of the read path of the
+    // indexes created before #5712 lower it to create a file in the legacy sorted layout.
+    static volatile int layoutVersion = HashIndexBucket.CURRENT_VERSION;
+
+    @Override
+    public IndexInternal create(final IndexBuilder<?> builder) {
+      // Refuse a key type the bucket cannot encode BEFORE any file is created, so the failure names the type instead
+      // of surfacing on the first insert as an unsupported-key-type error (issue #5677).
+      HashIndexBucket.checkSupportedKeyTypes(builder.getIndexName(), builder.getKeyTypes());
+
+      // Use the hash default (4KB, 16KB for variable-width keys; vs 256KB for LSM) when the caller did not ask for a page size. Asking IS
+      // distinguishable from not asking (issue #5713): the builder carries an explicit unset marker, so an explicit
+      // 262144 now reaches HashIndexBucket and is refused for exceeding the 16-bit addressing limit, instead of being
+      // silently remapped to the default - which used to make that one value impossible to request.
+      final int pageSize = builder.getPageSize(HashIndexBucket.defaultPageSize(builder.getKeyTypes()));
+      return new HashIndex(builder.getDatabase(), builder.getIndexName(), builder.isUnique(), builder.getFilePath(),
+          ComponentFile.MODE.READ_WRITE, builder.getKeyTypes(), pageSize, builder.getNullStrategy(), layoutVersion);
+    }
+  }
+
+  public static class PaginatedComponentFactoryHandlerUnique implements ComponentFactory.PaginatedComponentFactoryHandler {
+    @Override
+    public PaginatedComponent createOnLoad(final DatabaseInternal database, final String name, final String filePath, final int id,
+        final ComponentFile.MODE mode, final int pageSize, final int version) throws IOException {
+      final HashIndex index = new HashIndex(database, name, true, filePath, id, mode, pageSize, version);
+      return index.bucket;
+    }
+  }
+
+  public static class PaginatedComponentFactoryHandlerNotUnique implements ComponentFactory.PaginatedComponentFactoryHandler {
+    @Override
+    public PaginatedComponent createOnLoad(final DatabaseInternal database, final String name, final String filePath, final int id,
+        final ComponentFile.MODE mode, final int pageSize, final int version) throws IOException {
+      final HashIndex index = new HashIndex(database, name, false, filePath, id, mode, pageSize, version);
+      return index.bucket;
+    }
+  }
+
+  // ─── CONSTRUCTORS ────────────────────────────────────────
+
+  /**
+   * Called at creation time.
+   * <p>
+   * {@code pageSize} must already be resolved: "the caller did not ask for one" is a state of {@link IndexBuilder},
+   * not of this constructor, and {@code HashIndexFactoryHandler} turns it into {@link HashIndexBucket#DEF_PAGE_SIZE}
+   * before getting here. A value this class cannot use is therefore an error rather than a request for the default,
+   * and {@link HashIndexBucket#checkSupportedPageSize} reports it naming the legal range. Keeping a second silent
+   * fallback here would put the default in two layers and hide such a call (#5713).
+   */
+  public HashIndex(final DatabaseInternal database, final String name, final boolean unique, final String filePath,
+      final ComponentFile.MODE mode, final Type[] keyTypes, final int pageSize,
+      final LSMTreeIndexAbstract.NULL_STRATEGY nullStrategy) {
+    this(database, name, unique, filePath, mode, keyTypes, pageSize, nullStrategy, HashIndexBucket.CURRENT_VERSION);
+  }
+
+  HashIndex(final DatabaseInternal database, final String name, final boolean unique, final String filePath,
+      final ComponentFile.MODE mode, final Type[] keyTypes, final int pageSize,
+      final LSMTreeIndexAbstract.NULL_STRATEGY nullStrategy, final int layoutVersion) {
+    try {
+      this.name = name;
+      this.metadata = new IndexMetadata(null, null, -1);
+      this.bucket = new HashIndexBucket(this, database, name, unique, filePath, mode, keyTypes, pageSize, nullStrategy,
+          layoutVersion);
+    } catch (final IOException e) {
+      throw new IndexException("Error on creating hash index '" + name + "'", e);
+    }
+  }
+
+  /**
+   * Called at load time.
+   */
+  public HashIndex(final DatabaseInternal database, final String name, final boolean unique, final String filePath,
+      final int id, final ComponentFile.MODE mode, final int pageSize, final int version) throws IOException {
+    // The name passed here is the component name parsed from the on-disk file, which is ALREADY in its
+    // encoded form. Re-encoding it would double-encode special characters (e.g. "%7E" -> "%257E") so the
+    // wrapper name no longer matches the persisted schema entry, breaking inherited-index lookups on
+    // multi-label/inherited types after a restart (#4454).
+    this.name = name;
+    this.metadata = new IndexMetadata(null, null, -1);
+    this.bucket = new HashIndexBucket(this, database, name, unique, filePath, id, mode, pageSize, version);
+  }
+
+  // ─── INDEX INTERFACE ─────────────────────────────────────
+
+  @Override
+  public IndexCursor get(final Object[] keys) {
+    return get(keys, -1);
+  }
+
+  @Override
+  public IndexCursor get(final Object[] keys, final int limit) {
+    checkIsValid();
+    final Object[] convertedKeys;
+    try {
+      convertedKeys = convertKeys(keys);
+    } catch (final IllegalArgumentException e) {
+      // a lookup key the declared type cannot read equals no indexed key: no row, as without the index (issue #8888)
+      LogManager.instance().log(this, Level.FINE, "Lookup key cannot be read as the key types of index '%s': no row", e, getName());
+      return EMPTY_CURSOR;
+    }
+
+    // A key of a kind the declared type cannot hold is no key either, and equals no indexed key (issue #10541)
+    if (!areReadAsKeys(keys, convertedKeys))
+      return EMPTY_CURSOR;
+
+    if (getDatabase().getTransaction().getStatus() == TransactionContext.STATUS.BEGUN) {
+      Set<IndexCursorEntry> txChanges = null;
+      // what the pending entries of this key hide from the disk result, or null when they hide nothing (#6970)
+      PendingIndexRemovals removals = null;
+      int pendingEntries = 0;
+      // the entries of an all-null key belong to different records, so a pending removal of one never removes the key (issue #9237)
+      final boolean unique = isUnique() && !LSMTreeIndexAbstract.isKeyNull(convertedKeys);
+
+      final Map<TransactionIndexContext.ComparableKey, Map<TransactionIndexContext.IndexKey, TransactionIndexContext.IndexKey>> indexChanges =
+          getDatabase().getTransaction().getIndexChanges().getIndexKeys(getName());
+      if (indexChanges != null) {
+        final Map<TransactionIndexContext.IndexKey, TransactionIndexContext.IndexKey> values =
+            indexChanges.get(new TransactionIndexContext.ComparableKey(convertedKeys));
+        if (values != null) {
+          pendingEntries = values.size();
+          for (final TransactionIndexContext.IndexKey value : values.values()) {
+            if (value != null) {
+              if (unique && PendingIndexRemovals.removesWholeKey(value))
+                // ON A UNIQUE INDEX NOTHING SURVIVES A WHOLE-KEY REMOVAL: ANSWER BEFORE ALLOCATING THE FILTER
+                return EMPTY_CURSOR;
+
+              // #6970: which disk RIDs a pending entry hides is decided by PendingIndexRemovals
+              removals = PendingIndexRemovals.accumulate(removals, value);
+              if (value.operation == TransactionIndexContext.IndexKey.IndexKeyOperation.REMOVE)
+                continue;
+
+              if (txChanges == null)
+                txChanges = new HashSet<>();
+
+              txChanges.add(new IndexCursorEntry(convertedKeys, value.rid, 1));
+
+              if (limit > -1 && txChanges.size() > limit)
+                return new TempIndexCursor(TypeIndex.cappedTo(txChanges, limit));
+            }
+          }
+        }
+      }
+
+      // the disk rows that a pending removal hides do not count towards the limit: each pending entry hides at most one row, so
+      // that many more are read and the limit is applied to the merged rows below. A key-wide removal hides every row
+      final int diskLimit = removals == null || removals.isKeyWide() || limit < 0 ? limit : (int) Math.min(Integer.MAX_VALUE, (long) limit + pendingEntries);
+      final IndexCursor result = lock.executeInReadLock(() -> getDiskResult(convertedKeys, diskLimit));
+
+      if (txChanges != null || removals != null) {
+        if (txChanges == null)
+          txChanges = new HashSet<>();
+
+        while (result.hasNext()) {
+          final Identifiable next = result.next();
+          if (removals != null && removals.hides(next))
+            continue;
+          txChanges.add(new IndexCursorEntry(convertedKeys, next, 1));
+        }
+        return new TempIndexCursor(TypeIndex.cappedTo(txChanges, limit));
+      }
+
+      return result;
+    }
+
+    return lock.executeInReadLock(() -> getDiskResult(convertedKeys, limit));
+  }
+
+  private IndexCursor getDiskResult(final Object[] convertedKeys, final int limit) {
+    try {
+      final List<RID> rids = bucket.get(convertedKeys, isUnique() && !LSMTreeIndexAbstract.isKeyNull(convertedKeys) ? 1 : limit);
+      if (rids.isEmpty())
+        return EMPTY_CURSOR;
+
+      // Upgrade bare RIDs from bucket storage to DatabaseRIDs at the cursor (user API) boundary so cursor.next().asDocument() resolves correctly.
+      final DatabaseInternal db = getDatabase();
+      final List<IndexCursorEntry> entries = new ArrayList<>(rids.size());
+      for (final RID rid : rids)
+        entries.add(new IndexCursorEntry(convertedKeys, rid instanceof DatabaseRID ? rid : db.newRID(rid.getBucketId(), rid.getPosition()), 1));
+      return new TempIndexCursor(entries);
+    } catch (final IOException e) {
+      throw new IndexException("Error on hash index lookup for '" + name + "'", e);
+    }
+  }
+
+  @Override
+  public void put(final Object[] keys, final RID[] rids) {
+    checkIsValid();
+    final Object[] convertedKeys = convertKeys(keys);
+
+    if (getDatabase().getTransaction().getStatus() == TransactionContext.STATUS.BEGUN) {
+      final TransactionContext tx = getDatabase().getTransaction();
+      for (final RID rid : rids)
+        tx.addIndexOperation(this, TransactionIndexContext.IndexKey.IndexKeyOperation.ADD, convertedKeys, rid);
+    } else {
+      // The null strategy is enforced where the entry reaches the index, which is the commit for a transaction: exactly
+      // when the LSM index does it (issue #9074)
+      checkForNulls(keys);
+      lock.executeInReadLock(() -> {
+        try {
+          for (final RID rid : rids)
+            bucket.put(convertedKeys, rid);
+        } catch (final IOException e) {
+          throw new IndexException("Error on hash index put for '" + name + "'", e);
+        }
+        return null;
+      });
+    }
+  }
+
+  @Override
+  public void remove(final Object[] keys) {
+    checkIsValid();
+    final Object[] convertedKeys = convertKeys(keys);
+
+    if (getDatabase().getTransaction().getStatus() == TransactionContext.STATUS.BEGUN)
+      getDatabase().getTransaction()
+          .addIndexOperation(this, TransactionIndexContext.IndexKey.IndexKeyOperation.REMOVE, convertedKeys, null);
+    else
+      lock.executeInReadLock(() -> {
+        try {
+          bucket.remove(convertedKeys);
+        } catch (final IOException e) {
+          throw new IndexException("Error on hash index remove for '" + name + "'", e);
+        }
+        return null;
+      });
+  }
+
+  @Override
+  public void remove(final Object[] keys, final Identifiable rid) {
+    checkIsValid();
+
+    // rid may be null when the transaction commit layer replays a remove-all-for-key operation
+    // (originally queued via remove(keys) without a specific RID) - fall back accordingly.
+    if (rid == null) {
+      remove(keys);
+      return;
+    }
+
+    final Object[] convertedKeys = convertKeys(keys);
+
+    if (getDatabase().getTransaction().getStatus() == TransactionContext.STATUS.BEGUN)
+      getDatabase().getTransaction()
+          .addIndexOperation(this, TransactionIndexContext.IndexKey.IndexKeyOperation.REMOVE, convertedKeys, rid.getIdentity());
+    else
+      lock.executeInReadLock(() -> {
+        try {
+          bucket.remove(convertedKeys, rid.getIdentity());
+        } catch (final IOException e) {
+          throw new IndexException("Error on hash index remove for '" + name + "'", e);
+        }
+        return null;
+      });
+  }
+
+  // Only a put is checked. A remove can never add an entry, and refusing it would leave undeletable the rows a hash index
+  // already holds under a key with a null (the strategy was stored but not enforced before #9074). A lookup is lenient for
+  // the same reason: it asks for a key, it does not add one.
+  private void checkForNulls(final Object[] keys) {
+    LSMTreeIndexAbstract.checkForNulls(bucket.nullStrategy, getTypeName(), getPropertyNames(), keys);
+  }
+
+  @Override
+  public long countEntries() {
+    checkIsValid();
+    try {
+      return bucket.countEntries();
+    } catch (final IOException e) {
+      throw new IndexException("Error counting hash index entries for '" + name + "'", e);
+    }
+  }
+
+  @Override
+  public Schema.INDEX_TYPE getType() {
+    return Schema.INDEX_TYPE.HASH;
+  }
+
+  @Override
+  public String getTypeName() {
+    return metadata.typeName;
+  }
+
+  @Override
+  public List<String> getPropertyNames() {
+    return metadata.propertyNames;
+  }
+
+  @Override
+  public String getName() {
+    return name;
+  }
+
+  @Override
+  public LSMTreeIndexAbstract.NULL_STRATEGY getNullStrategy() {
+    return bucket.nullStrategy;
+  }
+
+  @Override
+  public void setNullStrategy(final LSMTreeIndexAbstract.NULL_STRATEGY nullStrategy) {
+    checkIsValid();
+    bucket.nullStrategy = nullStrategy;
+  }
+
+  @Override
+  public boolean isUnique() {
+    return bucket.isUnique();
+  }
+
+  @Override
+  public int getAssociatedBucketId() {
+    return metadata.associatedBucketId;
+  }
+
+  @Override
+  public boolean supportsOrderedIterations() {
+    return false;
+  }
+
+  @Override
+  public boolean isAutomatic() {
+    return metadata.hasIndexedProperties();
+  }
+
+  // ─── INDEX INTERNAL ──────────────────────────────────────
+
+  @Override
+  public long build(final int buildIndexBatchSize, final boolean sharesCallerTransaction,
+      final BuildIndexCallback callback) {
+    checkIsValid();
+    final AtomicLong total = new AtomicLong();
+
+    if (metadata.propertyNames == null || metadata.propertyNames.isEmpty())
+      throw new IndexException("Cannot rebuild index '" + name + "' because metadata information are missing");
+
+    final DatabaseInternal db = getDatabase();
+
+    if (status.compareAndSet(INDEX_STATUS.AVAILABLE, INDEX_STATUS.UNAVAILABLE)) {
+      LogManager.instance().log(this, Level.INFO, "Building hash index '%s' on %d properties...", name, metadata.propertyNames.size());
+
+      final long startTime = System.currentTimeMillis();
+
+      db.scanBucket(db.getSchema().getBucketById(metadata.associatedBucketId).getName(), record -> {
+        final Document source = IndexInternal.buildSourceRecord(db, record, sharesCallerTransaction);
+        db.getIndexer().addToIndex(HashIndex.this, record.getIdentity(), source);
+        total.incrementAndGet();
+
+        if (total.get() % 10_000 == 0) {
+          final long elapsed = System.currentTimeMillis() - startTime;
+          final double rate = total.get() / (elapsed / 1000.0);
+          LogManager.instance().log(this, Level.INFO, "Building hash index '%s': processed %d records (%.0f records/sec)...",
+              name, total.get(), rate);
+        }
+
+        IndexInternal.commitBuildBatch(db, total.get(), buildIndexBatchSize, sharesCallerTransaction);
+
+        if (callback != null)
+          callback.onDocumentIndexed(source, total.get());
+
+        return true;
+      }, (rid, exception) -> {
+        // Propagate callback failures (e.g. DuplicatedKeyException from a unique-index build on pre-existing duplicates)
+        // instead of swallowing them with a SEVERE log, which would leave the index silently inconsistent.
+        if (exception instanceof RuntimeException re)
+          throw re;
+        throw new IndexException("Error on building hash index '" + name + "' at record " + rid, exception);
+      });
+
+      final long elapsed = System.currentTimeMillis() - startTime;
+      LogManager.instance().log(this, Level.INFO, "Completed building hash index '%s': processed %d records in %dms",
+          name, total.get(), elapsed);
+
+      status.set(INDEX_STATUS.AVAILABLE);
+    } else
+      throw new NeedRetryException("Error on building index '" + name + "' because not available");
+
+    return total.get();
+  }
+
+  @Override
+  public boolean compact() {
+    // Hash indexes don't need compaction
+    return false;
+  }
+
+  @Override
+  public IndexMetadata getMetadata() {
+    return metadata;
+  }
+
+  @Override
+  public void setMetadata(final IndexMetadata metadata) {
+    checkIsValid();
+    this.metadata = metadata;
+    updateCaseInsensitiveKeys();
+  }
+
+  @Override
+  public void setMetadata(final JSONObject indexJSON) {
+    final LSMTreeIndexAbstract.NULL_STRATEGY nullStrategy =
+        LSMTreeIndexAbstract.NULL_STRATEGY.valueOf(
+            indexJSON.getString("nullStrategy", LSMTreeIndexAbstract.NULL_STRATEGY.ERROR.name()));
+
+    setNullStrategy(nullStrategy);
+
+    if (indexJSON.has("typeName"))
+      this.metadata.typeName = indexJSON.getString("typeName");
+    if (indexJSON.has("properties")) {
+      final var jsonArray = indexJSON.getJSONArray("properties");
+      this.metadata.propertyNames = new ArrayList<>();
+      for (int i = 0; i < jsonArray.length(); i++)
+        metadata.propertyNames.add(jsonArray.getString(i));
+    }
+    final var collationsJSON = indexJSON.getJSONArray("collations", null);
+    if (collationsJSON != null)
+      metadata.collations = collationsJSON.toListOfStrings();
+
+    updateCaseInsensitiveKeys();
+  }
+
+  /**
+   * Propagates CI collation flags from {@link #metadata} to {@link #caseInsensitiveKeys}, mirroring
+   * {@code LSMTreeIndex.updateCaseInsensitiveKeys()} - see #7766.
+   */
+  private void updateCaseInsensitiveKeys() {
+    if (metadata != null && metadata.hasAnyCaseInsensitive()) {
+      final boolean[] flags = new boolean[metadata.propertyNames.size()];
+      for (int i = 0; i < flags.length; i++)
+        flags[i] = metadata.isCaseInsensitive(i);
+      caseInsensitiveKeys = flags;
+    }
+  }
+
+  @Override
+  public boolean setStatus(final INDEX_STATUS[] expectedStatuses, final INDEX_STATUS newStatus) {
+    for (final INDEX_STATUS expectedStatus : expectedStatuses)
+      if (this.status.compareAndSet(expectedStatus, newStatus))
+        return true;
+    return false;
+  }
+
+  @Override
+  public void close() {
+    checkIsValid();
+    if (status.compareAndSet(INDEX_STATUS.AVAILABLE, INDEX_STATUS.UNAVAILABLE)) {
+      lock.executeInWriteLock(() -> {
+        if (bucket != null)
+          bucket.close();
+        return null;
+      });
+    }
+  }
+
+  @Override
+  public void drop() {
+    if (status.get() != INDEX_STATUS.UNAVAILABLE)
+      if (!status.compareAndSet(INDEX_STATUS.AVAILABLE, INDEX_STATUS.UNAVAILABLE))
+        throw new NeedRetryException("Error on dropping index '" + name + "' because not available");
+
+    if (bucket == null)
+      return;
+
+    lock.executeInWriteLock(() -> {
+      try {
+        bucket.drop();
+        return null;
+      } catch (final IOException e) {
+        throw new IndexException("Error dropping hash index '" + name + "'", e);
+      } finally {
+        valid = false;
+      }
+    });
+  }
+
+  @Override
+  public Map<String, Long> getStats() {
+    final Map<String, Long> stats = new HashMap<>();
+    stats.put("totalEntries", (long) bucket.getTotalEntries());
+    stats.put("globalDepth", (long) bucket.getGlobalDepth());
+    return stats;
+  }
+
+  @Override
+  public int getFileId() {
+    return bucket.getFileId();
+  }
+
+  @Override
+  public PaginatedComponent getComponent() {
+    return bucket;
+  }
+
+  @Override
+  public Type[] getKeyTypes() {
+    return bucket.keyTypes;
+  }
+
+  @Override
+  public byte[] getBinaryKeyTypes() {
+    // The types declared by the schema, not the ones the bucket writes on the page: callers compare these against
+    // other indexes' key types and use them to coerce user-supplied values.
+    return bucket.declaredKeyTypes;
+  }
+
+  @Override
+  public List<Integer> getFileIds() {
+    return Collections.singletonList(getFileId());
+  }
+
+  @Override
+  public List<String> checkIntegrity() {
+    return bucket.checkMetadataIntegrity();
+  }
+
+  @Override
+  public void setTypeIndex(final TypeIndex typeIndex) {
+    this.typeIndex = typeIndex;
+  }
+
+  @Override
+  public TypeIndex getTypeIndex() {
+    return typeIndex;
+  }
+
+  @Override
+  public int getPageSize() {
+    return bucket.getPageSize();
+  }
+
+  /**
+   * An index created before the page-size guard of #5713 can carry a page size its bucket pages cannot address, and any
+   * new file built from that configuration would be refused. A rebuild drops the index before recreating it, so
+   * carrying the value over would delete the index and then fail to build its replacement. Falling back to the default
+   * makes the rebuild the repair the corruption message promises, and lets a bucket or a sub type be added to a type
+   * that carries such an index.
+   */
+  @Override
+  public int getPageSizeForNewFile() {
+    final int pageSize = getPageSize();
+    if (!HashIndexBucket.isSupportedPageSize(pageSize))
+      return HashIndexBucket.defaultPageSize(bucket.keyTypes);
+    // A rebuild is also how an index created before #5712 moves to the current layout: the 64 KB it was given by default
+    // is the one size that layout no longer wants, so it takes the new default instead of carrying it over
+    return !bucket.tagged && pageSize == HashIndexBucket.LEGACY_DEF_PAGE_SIZE ?
+        HashIndexBucket.defaultPageSize(bucket.keyTypes) :
+        pageSize;
+  }
+
+  @Override
+  public boolean isCompacting() {
+    return false;
+  }
+
+  @Override
+  public boolean isValid() {
+    return valid;
+  }
+
+  @Override
+  public boolean scheduleCompaction() {
+    return false; // no compaction needed
+  }
+
+  @Override
+  public String getMostRecentFileName() {
+    return bucket.getName();
+  }
+
+  @Override
+  public JSONObject toJSON() {
+    final JSONObject json = new JSONObject();
+    json.put("type", getType());
+    json.put("bucket", getDatabase().getSchema().getBucketById(getAssociatedBucketId()).getName());
+    json.put("properties", getPropertyNames());
+    json.put("nullStrategy", getNullStrategy());
+    json.put("unique", isUnique());
+    if (metadata.hasAnyCaseInsensitive())
+      json.put("collations", metadata.collations);
+    return json;
+  }
+
+  @Override
+  public IndexInternal getAssociatedIndex() {
+    if (typeIndex != null)
+      return typeIndex.getAssociatedIndex();
+    return null;
+  }
+
+  @Override
+  public void updateTypeName(final String newTypeName) {
+    final String oldTypeName = metadata.typeName;
+    if (bucket != null) {
+      try {
+        // Rename through the component so the component name and the FileManager map follow the file. A null result
+        // means the index sits on a bucket attached with addBucket(), whose name does not follow the type name.
+        final String newComponentName = LocalSchema.rebaseComponentName(bucket.getName(), oldTypeName, newTypeName,
+            getDatabase().getSchema().getEncoding());
+        if (newComponentName != null)
+          bucket.rename(newComponentName);
+      } catch (final IOException e) {
+        // SchemaException, matching LSMTreeIndex.updateTypeName(): this runs inside LocalDocumentType.rename(),
+        // whose rollback catches IOException and SchemaException. An IndexException (a sibling, not a subclass)
+        // would escape that rollback and leave the renamed files behind an unsaved schema.
+        throw new SchemaException("Error on renaming index file for hash index '" + name + "'", e);
+      }
+    }
+    // Only once the file actually moved: on failure the caller reverts the type to its old name, and metadata
+    // already pointing at the new one would leave the index disagreeing with both the type and the file.
+    metadata.typeName = newTypeName;
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(name, metadata.associatedBucketId, metadata.typeName, metadata.propertyNames);
+  }
+
+  @Override
+  public boolean equals(final Object obj) {
+    if (obj == this)
+      return true;
+
+    if (!(obj instanceof HashIndex other))
+      return false;
+
+    if (!BinaryComparator.equalsString(name, other.name))
+      return false;
+
+    if (!BinaryComparator.equalsString(metadata.typeName, other.metadata.typeName))
+      return false;
+
+    if (metadata.associatedBucketId != other.metadata.associatedBucketId)
+      return false;
+
+    return metadata.propertyNames.equals(other.metadata.propertyNames);
+  }
+
+  @Override
+  public String toString() {
+    return name;
+  }
+
+  // ─── INTERNAL HELPERS ────────────────────────────────────
+
+  /**
+   * The single funnel every put/get/remove passes its key through, and therefore the one place where a key can be
+   * made to mean the same thing on the write side and on the lookup side.
+   * <p>
+   * The hash index settles key identity on BYTES - {@code HashIndexBucket} serializes the key, hashes those bytes to
+   * route it, and compares them raw to decide whether an entry matches - so every value type whose serialized form
+   * draws a distinction {@link BinaryComparator} does not has to be canonicalized here, or the two spellings of one
+   * key land in different slots: a lookup for one cannot find the other, and a UNIQUE index does not see the
+   * collision. That is the whole of {@link BinaryComparator#canonicalizeForByteEquality}, shared with the LSM index,
+   * which needs the same rule for its bloom filter (issue #7767; DECIMAL is the type it exists for, since
+   * {@link Type#convert} coerces the CLASS but preserves the SCALE).
+   * <p>
+   * Applied to the STORED key and not only to the hash, unlike the LSM index: here the bytes on the page ARE the
+   * equality test. An index created before this was applied therefore has to be rebuilt to answer for both
+   * spellings - and the rebuild surfaces whatever duplicates the constraint had been letting through.
+   */
+  private Object[] convertKeys(final Object[] keys) {
+    if (keys != null) {
+      final byte[] keyTypes = bucket.declaredKeyTypes;
+      final Object[] convertedKeys = new Object[keys.length];
+      for (int i = 0; i < keys.length; ++i) {
+        if (keys[i] == null)
+          continue;
+        // convertIndexKeyOrNull(), not convert(): the twin of LSMTreeIndexAbstract#convertKeysToDeclaredTypes and
+        // for the same reason. The keys reaching here are whatever the records hold, and on a schemaless property
+        // that can include a date the type this index settled on cannot read. Such a row indexes under a null key
+        // and the build carries on; refusing it would make one heterogeneous record fail CREATE INDEX outright -
+        // and, since build() rethrows, would also fail an ordinary INSERT that used to index a null key and
+        // continue (issue #8090, which made convert() itself strict). Every other mismatch still fails the build.
+        convertedKeys[i] = BinaryComparator.canonicalizeForByteEquality(
+            Type.convertIndexKeyOrNull(getDatabase(), keys[i], BinaryTypes.getClassFromType(keyTypes[i])));
+
+        // Fold CI-collated String components the same way LSMTreeIndexAbstract#convertKeysToDeclaredTypes does, so
+        // writes and lookups agree on the same key: HashIndexBucket has no collation concept of its own (#7766).
+        if (convertedKeys[i] instanceof String string && caseInsensitiveKeys != null && i < caseInsensitiveKeys.length
+            && caseInsensitiveKeys[i])
+          convertedKeys[i] = string.toLowerCase(Locale.ROOT);
+      }
+      return convertedKeys;
+    }
+    return null;
+  }
+
+  @Override
+  public Object[] convertLookupKeys(final Object[] keys) {
+    return convertKeys(keys);
+  }
+
+  /**
+   * Whether every component of a lookup key, converted already by {@link #convertKeys}, was read as a key of the index (issue #10541);
+   * a null component is not asked about.
+   */
+  private boolean areReadAsKeys(final Object[] keys, final Object[] convertedKeys) {
+    if (keys == null || convertedKeys == null)
+      return true;
+
+    final byte[] keyTypes = bucket.declaredKeyTypes;
+    for (int i = 0; i < keys.length && i < convertedKeys.length && i < keyTypes.length; ++i)
+      if (!Type.isReadAsIndexKey(keys[i], convertedKeys[i], BinaryTypes.getClassFromType(keyTypes[i])))
+        return false;
+    return true;
+  }
+
+  private void checkIsValid() {
+    if (!valid)
+      throw new IndexException("Hash index '" + name + "' is not valid. Probably has been dropped or rebuilt");
+  }
+
+  DatabaseInternal getDatabase() {
+    return bucket.getDatabase();
+  }
+}

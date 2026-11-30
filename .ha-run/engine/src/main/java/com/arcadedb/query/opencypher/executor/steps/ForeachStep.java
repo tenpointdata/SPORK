@@ -1,0 +1,466 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.opencypher.executor.steps;
+
+import com.arcadedb.database.Document;
+import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.LightEdgeRID;
+import com.arcadedb.query.opencypher.ast.ClauseEntry;
+import com.arcadedb.query.opencypher.ast.CreateClause;
+import com.arcadedb.query.opencypher.ast.DeleteClause;
+import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.ForeachClause;
+import com.arcadedb.query.opencypher.ast.MergeClause;
+import com.arcadedb.query.opencypher.ast.RemoveClause;
+import com.arcadedb.query.opencypher.ast.SetClause;
+import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
+import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
+import com.arcadedb.query.sql.executor.AbstractExecutionStep;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import com.arcadedb.query.sql.executor.IteratorResultSet;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.NoSuchElementException;
+
+/**
+ * Execution step for FOREACH clause.
+ * FOREACH iterates over a list and executes write clauses (CREATE, SET, DELETE, MERGE)
+ * for each element, then passes through the original input rows unchanged.
+ * <p>
+ * Example: FOREACH (i IN [1, 2, 3] | CREATE (:Node {id: i}))
+ */
+public class ForeachStep extends AbstractExecutionStep {
+  private final ForeachClause foreachClause;
+  // WHAT THE DELETES OF EVERY ITERATION HAVE DELETED SO FAR: AN ELEMENT A LATER ITERATION BINDS AGAIN, OR A RELATIONSHIP
+  // AN EARLIER ONE'S DETACH TOOK AWAY, IS NOT DELETED AND COUNTED AGAIN (#10008)
+  private final DeleteStep.DeletedSoFar deletedSoFar = new DeleteStep.DeletedSoFar();
+  private final ExpressionEvaluator evaluator;
+  private final CypherFunctionFactory functionFactory;
+
+  /**
+   * When true, the whole upstream row set is read to completion before the first FOREACH iteration
+   * runs. Needed only when this FOREACH's body contains a DELETE ({@link ForeachClause#containsDelete()})
+   * AND the MATCH feeding this FOREACH can let a later row observe what an earlier row's DELETE already
+   * removed - either because it has disconnected path patterns (see
+   * {@link com.arcadedb.query.opencypher.ast.MatchClause#hasDisconnectedPathPatterns(java.util.List)}),
+   * which can bind the same underlying vertex/edge across more than one output row (issue #6491), or
+   * because it has a variable-length/quantified relationship (see
+   * {@link com.arcadedb.query.opencypher.ast.MatchClause#hasVariableLengthRelationships(java.util.List)}),
+   * whose traverser keeps edge-segment cursors open across the rows it is still producing (issue #7023).
+   * Either way, a DELETE inside one iteration's body removing an entity while a later row is still being
+   * produced makes that row dereference an already-removed record - the identical hazard
+   * {@code DeleteStep} guards against, just reached through FOREACH's own row-by-row loop instead.
+   */
+  private final boolean eagerMaterialize;
+
+  /**
+   * When true, the FOREACH body is executed for every upstream row before the first output row is
+   * emitted, instead of one {@code nRecords}-sized batch at a time.
+   * <p>
+   * The pull model hands {@code nRecords} (100, see {@code CypherExecutionPlan}) down the pipeline,
+   * so without this flag a FOREACH followed by a clause that reads the graph applies the writes of a
+   * whole batch of rows and only then lets the reader see the first of them. The reader therefore
+   * observes neither the pre-FOREACH state nor the post-FOREACH state but a snapshot taken at an
+   * arbitrary batch boundary: {@code UNWIND range(0, 100) AS i FOREACH (j IN range(0, 9) | CREATE
+   * (:L1)) CALL meta.stats() YIELD value AS stats RETURN stats.nodeCount} reported 1000 for the
+   * first 100 rows and 1010 for the 101st, purely because 100 is the batch size (issue #6922).
+   * <p>
+   * openCypher makes an updating clause eager with respect to a following read for exactly this
+   * reason, so the fix is to finish all the writes first: every downstream row then sees the same,
+   * complete post-FOREACH graph. The flag is set by the planner only when a later clause actually
+   * reads the graph, so the streaming {@code MATCH ... FOREACH ... RETURN} bulk-update shape keeps
+   * its bounded memory profile.
+   * <p>
+   * What eagerness costs is memory: the input rows are held until the last write is applied. A bulk
+   * query whose input does not fit in memory can trade the guarantee back for streaming by setting
+   * {@code arcadedb.opencypher.foreachEagerRead} to false. Chunking instead of streaming would not
+   * be a fix - a smaller chunk only moves the boundary the reader sees the writes at.
+   */
+  private final boolean eagerExecution;
+
+  // THE ROWS MATERIALIZED, UNDER THE PER-OPERATION CAP AND THE HEAP BUDGET OF ALL THE QUERIES (ISSUES #8585, #8591). ON
+  // THE STEP: THE CLOSE() OF A QUERY REACHES THE STEPS, NOT THEIR RESULT SETS
+  private OperationHeapLimit heapLimit;
+  // THE INPUT ROWS AN EAGER EXECUTION HOLDS UNTIL THE LAST WRITE IS APPLIED (see eagerExecution), UNDER THE SAME LIMITS
+  private OperationHeapLimit eagerHeapLimit;
+
+  public ForeachStep(final ForeachClause foreachClause, final CommandContext context,
+                     final CypherFunctionFactory functionFactory) {
+    this(foreachClause, context, functionFactory, false, false);
+  }
+
+  public ForeachStep(final ForeachClause foreachClause, final CommandContext context,
+                     final CypherFunctionFactory functionFactory, final boolean eagerMaterialize,
+                     final boolean eagerExecution) {
+    super(context);
+    this.foreachClause = foreachClause;
+    this.functionFactory = functionFactory;
+    this.evaluator = new ExpressionEvaluator(functionFactory);
+    this.eagerMaterialize = eagerMaterialize;
+    this.eagerExecution = eagerExecution;
+  }
+
+  @Override
+  public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
+    final boolean hasPrevious = prev != null;
+
+    return new ResultSet() {
+      private ResultSet prevResults = null;
+      private List<Result> materializedInput = null;
+      private int materializedIndex = 0;
+      private final List<Result> buffer = new ArrayList<>();
+      private int bufferIndex = 0;
+      private boolean finished = false;
+
+      @Override
+      public boolean hasNext() {
+        if (bufferIndex < buffer.size())
+          return true;
+        if (finished)
+          return false;
+        fetchMore(nRecords);
+        return bufferIndex < buffer.size();
+      }
+
+      @Override
+      public Result next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        final Result result = buffer.get(bufferIndex++);
+        if (finished && eagerHeapLimit != null && bufferIndex == buffer.size()) {
+          // EVERY ROW OF THE EAGER EXECUTION WAS SERVED: IT IS NOT NEEDED ANYMORE, EVEN IF THE CONSUMER KEEPS THE RESULT
+          // SET OPEN
+          buffer.clear();
+          bufferIndex = 0;
+          eagerHeapLimit.release();
+        }
+        return result;
+      }
+
+      private boolean hasMoreInput() {
+        return materializedInput != null ? materializedIndex < materializedInput.size() : prevResults.hasNext();
+      }
+
+      private Result nextInput() {
+        return materializedInput != null ? materializedInput.get(materializedIndex++) : prevResults.next();
+      }
+
+      private void fetchMore(final int n) {
+        buffer.clear();
+        bufferIndex = 0;
+
+        if (prevResults == null) {
+          if (hasPrevious)
+            prevResults = prev.syncPull(context, nRecords);
+          else {
+            // Standalone FOREACH - create single empty input row
+            prevResults = new IteratorResultSet(List.of((ResultInternal) new ResultInternal()).iterator());
+          }
+          if (eagerMaterialize) {
+            // Read the whole upstream MATCH before the first FOREACH-body DELETE runs: see the
+            // eagerMaterialize field doc and DeleteStep's identical mechanism for issue #6491.
+            final long eagerBegin = context.isProfiling() ? System.nanoTime() : 0;
+            materializedInput = new ArrayList<>();
+            heapLimit = OperationHeapLimit.of(context, "FOREACH of a disconnected pattern");
+            try {
+              while (prevResults.hasNext()) {
+                final Result row = prevResults.next();
+                materializedInput.add(row);
+                heapLimit.add(materializedInput.size(), row);
+              }
+            } catch (final RuntimeException e) {
+              materializedInput = null;
+              releaseHeap();
+              throw e;
+            }
+            if (context.isProfiling())
+              cost += System.nanoTime() - eagerBegin;
+          }
+        }
+
+        while ((eagerExecution || buffer.size() < n) && hasMoreInput()) {
+          final Result inputRow = nextInput();
+          final long begin = context.isProfiling() ? System.nanoTime() : 0;
+          try {
+            if (context.isProfiling())
+              rowCount++;
+
+            executeForeach(inputRow, context);
+            // Pass through the input row unchanged
+            buffer.add(inputRow);
+            if (eagerExecution) {
+              // HELD UNTIL THE LAST WRITE IS APPLIED, NOT JUST FOR A BATCH (a materialized input shares the rows, so they
+              // are counted twice while both hold them: conservatively)
+              if (eagerHeapLimit == null)
+                eagerHeapLimit = OperationHeapLimit.of(context, "FOREACH eager execution");
+              eagerHeapLimit.add(buffer.size(), inputRow);
+            }
+          } finally {
+            if (context.isProfiling())
+              cost += System.nanoTime() - begin;
+          }
+        }
+
+        if (!hasMoreInput()) {
+          finished = true;
+          // EVERY INPUT ROW WAS PROCESSED: THE MATERIALIZED INPUT IS NOT NEEDED ANYMORE (THE UPSTREAM IS DRAINED)
+          if (materializedInput != null) {
+            materializedInput = null;
+            releaseHeap();
+          }
+        }
+      }
+
+      @Override
+      public void close() {
+        ForeachStep.this.close();
+      }
+    };
+  }
+
+  /**
+   * Executes the FOREACH body for a single input row.
+   * Evaluates the list expression, then for each element, executes the inner clauses.
+   */
+  private void executeForeach(final Result inputRow, final CommandContext context) {
+    final Expression listExpr = foreachClause.getListExpression();
+    final Object listValue = evaluator.evaluate(listExpr, inputRow, context);
+
+    if (listValue == null)
+      return;
+
+    // Convert to iterable
+    final Iterable<?> iterable;
+    if (listValue instanceof Collection)
+      iterable = (Collection<?>) listValue;
+    else if (listValue instanceof Iterable)
+      iterable = (Iterable<?>) listValue;
+    else
+      iterable = List.of(listValue);
+
+    final String variable = foreachClause.getVariable();
+
+    // The lightweight edges of the list are numbered before an iteration deletes any of them: a delete renumbers the
+    // twins left in the list, and the dedup across iterations tells twins apart by their number (#10008)
+    for (final Object element : iterable)
+      if (element instanceof Edge edge && edge.getIdentity() instanceof LightEdgeRID light)
+        light.getOccurrence();
+
+    // Per-iteration deferred-delete batching: see DeleteStep.DEFERRED_DELETE_BATCH_VAR.
+    final Object previousBatch = context.getVariable(DeleteStep.DEFERRED_DELETE_BATCH_VAR);
+    // In the statement's transaction, which OpenCypherQueryEngine opens when the caller has none (issue #10190)
+    try {
+      // Every iteration runs the inner clauses on a plan of its own, so nothing that loops over the list checks the
+      // statement's deadline or termination: checked here, once per element (issue #9680)
+      final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+      for (final Object element : iterable) {
+        guard.check();
+        final ResultInternal iterationRow = new ResultInternal();
+        for (final String prop : inputRow.getPropertyNames())
+          iterationRow.setProperty(prop, inputRow.getProperty(prop));
+        iterationRow.setProperty(variable, element);
+
+        final List<DeleteStep.DeferredDeleteTarget> deleteBatch = new ArrayList<>();
+        context.setVariable(DeleteStep.DEFERRED_DELETE_BATCH_VAR, deleteBatch);
+        try {
+          executeInnerClauses(iterationRow, context);
+
+          DeleteStep.flushDeferredDeletes(context, deleteBatch, deletedSoFar);
+        } finally {
+          context.setVariable(DeleteStep.DEFERRED_DELETE_BATCH_VAR, previousBatch);
+        }
+
+        // Inner write clauses (e.g. SET) mutate a fresh MutableDocument stored back on the iteration
+        // row, but the outer input row still references the original immutable snapshot. Sync those
+        // mutations back so the next iteration accumulates on the latest state and a RETURN in the
+        // same query observes the update, matching direct SET / Neo4j behaviour (issue #5114).
+        propagateMutationsToInputRow(inputRow, iterationRow);
+      }
+    } catch (final Exception e) {
+      if (e instanceof RuntimeException re)
+        throw re;
+      throw new CommandExecutionException("FOREACH execution failed", e);
+    }
+  }
+
+  /**
+   * Copies document-valued properties that the FOREACH body mutated on the per-iteration row back
+   * onto the passed-through input row. A write clause such as SET replaces the iteration row's
+   * binding with a fresh {@link com.arcadedb.database.MutableDocument} (or, for a label change, a
+   * new {@link com.arcadedb.graph.Vertex}); the outer input row still points at the pre-mutation
+   * snapshot. Restricting the sync to names already present in the input row (as documents) avoids
+   * leaking the loop variable or clause-bound temporaries into the query output.
+   * <p>
+   * A path the input row carries is synced the same way: the write already pointed the iteration row's copy of the path at
+   * the record it produced ({@link com.arcadedb.query.opencypher.executor.RowAliases}), so
+   * {@code FOREACH (item IN nodes(p) | SET item.value = 20) RETURN [x IN nodes(p) | x.value]} answers with the new value
+   * (issue #10890).
+   */
+  private void propagateMutationsToInputRow(final Result inputRow, final ResultInternal iterationRow) {
+    if (!(inputRow instanceof ResultInternal outer))
+      return;
+    for (final String propName : inputRow.getPropertyNames()) {
+      final Object outerValue = inputRow.getProperty(propName);
+      final Object innerValue;
+      if (outerValue instanceof Document) {
+        innerValue = iterationRow.getProperty(propName);
+        if (!(innerValue instanceof Document))
+          continue;
+      } else if (outerValue instanceof TraversalPath) {
+        innerValue = iterationRow.getProperty(propName);
+        if (!(innerValue instanceof TraversalPath))
+          continue;
+      } else
+        continue;
+      // Identity, not equals(): the written record has the same RID as the snapshot, so equals() would call them the same
+      if (innerValue != outerValue)
+        outer.setProperty(propName, innerValue);
+    }
+  }
+
+  /**
+   * Executes the inner clauses of the FOREACH body for a single iteration row.
+   * <p>
+   * The clauses are wired into a chained pipeline (each step's input is the previous step's output)
+   * instead of being run independently against the raw iteration row. This mirrors the main query
+   * pipeline and is required so that variables bound by one write clause are visible to the following
+   * clauses in the same body - e.g. {@code MERGE (a)-[r:MON]->(b) SET r.readback = true}, where SET
+   * must see the relationship {@code r} bound by MERGE (issue #4994).
+   */
+  private void executeInnerClauses(final ResultInternal iterationRow, final CommandContext context) {
+    final List<ClauseEntry> clauses = foreachClause.getInnerClauses();
+    if (clauses.isEmpty())
+      return;
+
+    // Source step that provides the iteration row as the single input to the chain.
+    AbstractExecutionStep tail = new AbstractExecutionStep(context) {
+      private boolean consumed = false;
+
+      @Override
+      public ResultSet syncPull(final CommandContext ctx, final int nRecords) {
+        if (consumed)
+          return new IteratorResultSet(List.<ResultInternal>of().iterator());
+        consumed = true;
+        return new IteratorResultSet(List.of(iterationRow).iterator());
+      }
+
+      @Override
+      public String getName() {
+        return "ForeachInputStep";
+      }
+
+      @Override
+      public String getType() {
+        return getName();
+      }
+
+      @Override
+      public String prettyPrint(final int depth, final int indent) {
+        return "  ".repeat(Math.max(0, depth * indent)) + "+ FOREACH INPUT";
+      }
+    };
+
+    for (final ClauseEntry clauseEntry : clauses) {
+      final AbstractExecutionStep step = createStepForClause(clauseEntry, context);
+      if (step == null)
+        continue;
+      step.setPrevious(tail);
+      tail = step;
+    }
+
+    // Drain the chain to trigger the write side effects; bindings propagate through the pipeline.
+    final ResultSet resultSet = tail.syncPull(context, 100);
+    while (resultSet.hasNext())
+      resultSet.next();
+  }
+
+  /**
+   * Builds the execution step for a single inner clause (CREATE, SET, DELETE, MERGE, REMOVE, nested
+   * FOREACH). Returns {@code null} for unsupported clause types.
+   */
+  private AbstractExecutionStep createStepForClause(final ClauseEntry clauseEntry, final CommandContext context) {
+    switch (clauseEntry.getType()) {
+      case CREATE:
+        final CreateClause createClause = clauseEntry.getTypedClause();
+        return new CreateStep(createClause, context, functionFactory);
+      case SET:
+        final SetClause setClause = clauseEntry.getTypedClause();
+        return new SetStep(setClause, context, functionFactory);
+      case DELETE:
+        // Non-eager DeleteStep is safe here: "tail" (the chain's source, above) feeds exactly one row
+        // per FOREACH iteration - a literal iterationRow, never a MATCH's row stream - so there is no
+        // second row that could re-enumerate and dereference an entity this DELETE already removed
+        // (the hazard MatchClause#hasDisconnectedPathPatterns() guards against; see issue #6491).
+        final DeleteClause deleteClause = clauseEntry.getTypedClause();
+        return new DeleteStep(deleteClause, context);
+      case MERGE:
+        final MergeClause mergeClause = clauseEntry.getTypedClause();
+        return new MergeStep(mergeClause, context, functionFactory);
+      case REMOVE:
+        final RemoveClause removeClause = clauseEntry.getTypedClause();
+        return new RemoveStep(removeClause, context, functionFactory);
+      case FOREACH:
+        // eagerExecution is deliberately left off for a nested FOREACH rather than forgotten: the
+        // chain built here is drained to exhaustion by executeInnerClauses() once per outer iteration,
+        // so the nRecords cap never splits a nested body across two pulls in the first place.
+        final ForeachClause nestedForeach = clauseEntry.getTypedClause();
+        return new ForeachStep(nestedForeach, context, functionFactory);
+      default:
+        return null;
+    }
+  }
+
+  private void releaseHeap() {
+    if (heapLimit != null)
+      heapLimit.release();
+  }
+
+  @Override
+  public void close() {
+    releaseHeap();
+    if (eagerHeapLimit != null)
+      eagerHeapLimit.release();
+    super.close();
+  }
+
+  @Override
+  public String prettyPrint(final int depth, final int indent) {
+    final StringBuilder builder = new StringBuilder();
+    final String ind = "  ".repeat(Math.max(0, depth * indent));
+    builder.append(ind);
+    builder.append("+ FOREACH (");
+    builder.append(foreachClause.getVariable());
+    builder.append(" IN ");
+    builder.append(foreachClause.getListExpression().getText());
+    builder.append(")");
+    if (context.isProfiling())
+      builder.append(" (").append(getCostFormatted()).append(")");
+    return builder.toString();
+  }
+}

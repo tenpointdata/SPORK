@@ -31,6 +31,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * Regression test for issue #4712: {@link TransactionManager#applyChanges} wrote a replicated/recovery page directly via
@@ -67,6 +68,10 @@ class Issue4712ReplicatedWriteLockTest extends TestHelper {
     final PageId pageId = new PageId(db, fileId, 0);
     final PageManager pageManager = db.getPageManager();
 
+    // Drain the older committed copy before taking the slot: replay materializes it before writing, and
+    // holding the slot first could otherwise block that flush instead of the replicated write.
+    pageManager.materializePendingFlushOfPage(db, pageId);
+
     // Pre-load the page into the read cache so applyChanges' internal version read is served from cache and does
     // not itself touch the interlock; the only contention point is then the replicated page write.
     final ImmutablePage page = pageManager.getImmutablePage(pageId, pageSize, false, true);
@@ -95,7 +100,8 @@ class Issue4712ReplicatedWriteLockTest extends TestHelper {
     final Field field = PageManager.class.getDeclaredField("pendingFlushPages");
     field.setAccessible(true);
     final ConcurrentMap<PageId, Boolean> pendingFlushPages = (ConcurrentMap<PageId, Boolean>) field.get(pageManager);
-    pendingFlushPages.put(pageId, Boolean.FALSE); // FALSE = read access in flight
+    // Do not replace an actual in-flight operation, which would let its cleanup release our simulated lock.
+    await().atMost(60, TimeUnit.SECONDS).until(() -> pendingFlushPages.putIfAbsent(pageId, Boolean.FALSE) == null);
 
     final CountDownLatch applyDone = new CountDownLatch(1);
     final AtomicReference<Throwable> error = new AtomicReference<>();
@@ -111,25 +117,39 @@ class Issue4712ReplicatedWriteLockTest extends TestHelper {
     applier.start();
 
     try {
-      // While the interlock is occupied applyChanges must NOT complete (the page write spins waiting for the lock).
-      assertThat(applyDone.await(500, TimeUnit.MILLISECONDS)).isFalse();
+      // Wait until the applier actually reaches the interlock. A timed absence of completion alone can pass simply
+      // because the applier was not scheduled, and can fail when the machine pauses after the lock is released.
+      await().atMost(60, TimeUnit.SECONDS).until(() -> applyDone.getCount() == 0 || isWaitingForPageIo(applier));
+      assertThat(error.get()).isNull();
+      assertThat(applyDone.getCount()).as("replay must wait at the page I/O interlock").isEqualTo(1);
     } finally {
-      // Release the interlock: the write can now proceed.
       pendingFlushPages.remove(pageId);
+      // Do not leave a live applier behind when an assertion fails: teardown closes its database.
+      if (!applyDone.await(60, TimeUnit.SECONDS)) {
+        applier.interrupt();
+        applier.join(60_000);
+      }
     }
 
-    // A generous bound, not a tight one: this only needs to be "clearly longer than the applier could ever take
-    // once unblocked" (a single yield-loop retry + a tiny page write). On a constrained/loaded CI runner sharing
-    // one JVM fork with the rest of the unit-test suite, 5s occasionally was not enough headroom for the applier
-    // thread to get scheduled promptly, causing intermittent failures unrelated to the interlock logic itself.
-    assertThat(applyDone.await(20, TimeUnit.SECONDS)).isTrue();
-    applier.join(20_000);
+    assertThat(applyDone.getCount()).as("replay completes after the page I/O interlock is released").isZero();
     assertThat(error.get()).isNull();
 
     // The new version was durably written and reloads correctly from disk.
     pageManager.removePageFromCache(pageId);
     final ImmutablePage reloaded = pageManager.getImmutablePage(pageId, pageSize, false, true);
     assertThat(reloaded.getVersion()).isEqualTo(baseVersion + 1);
+  }
+
+  private static boolean isWaitingForPageIo(final Thread thread) {
+    boolean inInterlock = false;
+    boolean inReplicatedWrite = false;
+    for (final StackTraceElement frame : thread.getStackTrace()) {
+      if (frame.getClassName().equals(PageManager.class.getName())) {
+        inInterlock |= frame.getMethodName().equals("concurrentPageAccess");
+        inReplicatedWrite |= frame.getMethodName().equals("writePageWithLock");
+      }
+    }
+    return inInterlock && inReplicatedWrite;
   }
 
   @Test

@@ -19,6 +19,7 @@
 package com.arcadedb.engine.timeseries;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -61,7 +62,7 @@ class Issue10107AppendBatchCallersConvertTest {
   private static final Pattern ENTRY_POINT = Pattern.compile("\\.\\s*(appendBatch|appendSamples|newRowSource)\\s*\\(");
 
   /** Directories that hold no production source of the repository, however deep. */
-  private static final Set<String> NOT_SOURCE = Set.of("node_modules", "target", ".git", ".claude", ".idea");
+  private static final Set<String> NOT_SOURCE = Set.of("node_modules", "target");
 
   /**
    * The engine itself, the class that appends the converted grid, and the two classes that reach the storage with a source they
@@ -81,12 +82,38 @@ class Issue10107AppendBatchCallersConvertTest {
     final Path repoRoot = Path.of("").toAbsolutePath().getParent();
     assertThat(repoRoot).isNotNull();
 
-    final List<String> offenders = new ArrayList<>();
     final int[] scanned = { 0 };
+    final List<String> offenders = findOffenders(repoRoot, scanned);
+
+    assertThat(scanned[0]).as("no production source found under " + repoRoot).isGreaterThan(1000);
+    assertThat(offenders)
+        .as("production classes that reach the storage of a time series engine (appendBatch, appendSamples, newRowSource) with a "
+            + "grid of their own, bypassing the conversion and the column constraints every ingestion path shares: build the rows "
+            + "with TimeSeriesStorableRows (convert + appendTo, or requireStorable for the async API) "
+            + "(issues #10107, #10381)")
+        .isEmpty();
+  }
+
+  @Test
+  void ignoresHiddenRunDirectoriesButScansNestedModules(@TempDir final Path root) throws IOException {
+    final Path hidden = root.resolve(".ha-run/engine/src/main/java/Copy.java");
+    final Path nested = root.resolve("bindings/python/src/main/java/Caller.java");
+    Files.createDirectories(hidden.getParent());
+    Files.createDirectories(nested.getParent());
+    Files.writeString(hidden, "engine.appendBatch(rows);");
+    Files.writeString(nested, "engine.appendBatch(rows);");
+
+    assertThat(findOffenders(root, new int[] { 0 })).containsExactly("bindings/python/src/main/java/Caller.java");
+  }
+
+  private static List<String> findOffenders(final Path repoRoot, final int[] scanned) throws IOException {
+    final List<String> offenders = new ArrayList<>();
     Files.walkFileTree(repoRoot, new SimpleFileVisitor<>() {
       @Override
       public FileVisitResult preVisitDirectory(final Path dir, final BasicFileAttributes attrs) {
-        return NOT_SOURCE.contains(String.valueOf(dir.getFileName())) ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
+        final String name = String.valueOf(dir.getFileName());
+        return !dir.equals(repoRoot) && (name.startsWith(".") || NOT_SOURCE.contains(name)) ?
+            FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
       }
 
       @Override
@@ -102,13 +129,7 @@ class Issue10107AppendBatchCallersConvertTest {
       }
     });
 
-    assertThat(scanned[0]).as("no production source found under " + repoRoot).isGreaterThan(1000);
-    assertThat(offenders)
-        .as("production classes that reach the storage of a time series engine (appendBatch, appendSamples, newRowSource) with a "
-            + "grid of their own, bypassing the conversion and the column constraints every ingestion path shares: build the rows "
-            + "with TimeSeriesStorableRows (convert + appendTo, or requireStorable for the async API) "
-            + "(issues #10107, #10381)")
-        .isEmpty();
+    return offenders;
   }
 
   /** Comment lines are not calls: the javadoc of the engine names these methods all over. */

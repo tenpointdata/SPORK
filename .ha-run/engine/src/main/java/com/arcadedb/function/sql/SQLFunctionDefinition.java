@@ -1,0 +1,104 @@
+package com.arcadedb.function.sql;/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import com.arcadedb.database.Database;
+import com.arcadedb.function.FunctionDefinition;
+import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import com.arcadedb.query.sql.executor.Result;
+
+import java.util.*;
+
+/**
+ * SQL implementation of a function. To define the function, pass the function name, code and optional parameters in the constructor.
+ *
+ * @author Luca Garulli (l.garulli@arcadedata.com)
+ */
+public class SQLFunctionDefinition implements FunctionDefinition {
+  private final Database database;
+  private final String   functionName;
+  private final String   implementation;
+  private final String[] parameterNames;
+
+  /**
+   * Creates the function with its name, implementation in form of text and optional parameters.
+   *
+   * @param functionName   Name of the function
+   * @param implementation Implementation code as string
+   * @param parameterNames Names of the parameters
+   */
+  public SQLFunctionDefinition(final Database database, final String functionName, final String implementation, final String... parameterNames) {
+    this.database = database;
+    this.functionName = functionName;
+    this.implementation = implementation;
+    this.parameterNames = parameterNames;
+  }
+
+  @Override
+  public String getName() {
+    return functionName;
+  }
+
+  public String getImplementation() {
+    return implementation;
+  }
+
+  public String[] getParameters() {
+    return parameterNames;
+  }
+
+  @Override
+  public Object execute(final Object... parameters) {
+    // Bind parameters to a Map with their names. A declared parameter the call omits is bound to null: optional by design, and
+    // bound, so the body is not refused for a placeholder with no value (issue #11098)
+    final Map<String, Object> paramMap = new HashMap<>();
+    if (parameterNames != null) {
+      for (int i = 0; i < parameterNames.length; i++)
+        paramMap.put(parameterNames[i], i < parameters.length ? parameters[i] : null);
+    }
+
+    // The rows of the body are held in a list, so they are under the element cap like any other sub-plan materialised (issue #10080)
+    final List<Result> rows = OperationHeapLimit.of(database, "SQL function '" + functionName + "'")
+        .materialize(database.command("sqlscript", implementation, paramMap));
+
+    if (rows.isEmpty())
+      return null;
+    if (rows.size() == 1)
+      return extractResult(rows.getFirst());
+
+    // The list is ours and nothing else holds it: the rows are replaced by what they stand for in place, instead of copying them
+    // into a second list for every call of a function that is often called per row
+    @SuppressWarnings("unchecked") final List<Object> values = (List<Object>) (List<?>) rows;
+    for (int i = 0; i < rows.size(); i++)
+      values.set(i, extractResult(rows.get(i)));
+    return values;
+  }
+
+  private static Object extractResult(Object first) {
+    if (first instanceof Result result) {
+      if (result.isElement())
+        first = result.toElement();
+      else if (result.isProjection()) {
+        final Set<String> properties = result.getPropertyNames();
+        if (properties.size() == 1)
+          first = result.getProperty(properties.iterator().next());
+      }
+    }
+    return first;
+  }
+}

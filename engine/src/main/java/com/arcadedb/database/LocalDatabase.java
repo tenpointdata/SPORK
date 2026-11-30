@@ -29,6 +29,7 @@ import com.arcadedb.database.async.OkCallback;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.Dictionary;
+import com.arcadedb.engine.PageConflictStats;
 import com.arcadedb.engine.ErrorRecordCallback;
 import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.LocalBucket;
@@ -83,6 +84,7 @@ import com.arcadedb.index.hash.HashIndexBucket;
 import com.arcadedb.index.lsm.LSMTreeIndexBloomFilter;
 import com.arcadedb.index.lsm.LSMTreeIndexCompacted;
 import com.arcadedb.index.lsm.LSMTreeIndexMutable;
+import com.arcadedb.index.ivfvector.IVFPostingsComponent;
 import com.arcadedb.index.sparsevector.SparseSegmentComponent;
 import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.index.vector.LSMVectorIndexGraphFile;
@@ -120,6 +122,7 @@ import com.arcadedb.utility.MultiIterator;
 import com.arcadedb.utility.RWLockContext;
 import com.arcadedb.utility.RetryBackoff;
 import com.arcadedb.utility.VectorApiSupport;
+import com.arcadedb.versioning.RecordVersioning;
 
 import java.io.File;
 import java.io.IOException;
@@ -169,6 +172,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   public static final int EDGE_LIST_INITIAL_CHUNK_SIZE         = 64;
   // #6965: page versions the replication log assigned but this node has not applied yet (HA leader only)
   private volatile PageVersionReservations pageVersionReservations;
+  // Issue 5 of the SPORK stress report: page-version conflicts by file, touched on the conflict path only
+  private final PageConflictStats pageConflictStats = new PageConflictStats();
   /**
    * Why this database refuses writes right now, empty when it accepts them (issue #8270). Never mutated: replaced as a whole
    * under {@link #writeRefusalLock}, so the commit path reads it with one volatile load and no lock.
@@ -204,8 +209,13 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   private record WriteRefusal(String reason, boolean unavailable) {
   }
   public static final int MAX_RECOMMENDED_EDGE_LIST_CHUNK_SIZE = 8192;
-  /** Header ({@code MutableEdgeSegment.CONTENT_START_POSITION}) plus room for a couple of maximum-width entries. */
-  public static final int MIN_EDGE_LIST_CHUNK_SIZE             = 32;
+  /**
+   * The smallest first chunk of an edge list: the 17-byte header ({@code MutableEdgeSegment.CONTENT_START_POSITION}) plus 47
+   * bytes, more than the widest entry (two RIDs of a 5-byte bucket and a 10-byte position, 30 bytes). At 32 a first chunk had 15
+   * bytes of entry room, so an entry with wide bucket ids or large positions did not fit in the chunk created to hold it and
+   * was dropped silently (review finding F4; such a refusal now throws, see {@code EdgeLinkedList.addToNewChunk}).
+   */
+  public static final int MIN_EDGE_LIST_CHUNK_SIZE             = 64;
 
   /**
    * The per-database settings file, next to {@code schema.json} in the database directory. Named here rather than
@@ -236,6 +246,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       LSMVectorIndex.FILE_EXT,
       LSMVectorIndexGraphFile.FILE_EXT,
       SparseSegmentComponent.FILE_EXT,
+      IVFPostingsComponent.FILE_EXT,
       TimeSeriesBucket.BUCKET_EXT,
       TimeSeriesTagDictionary.DICT_EXT,
       HashIndexBucket.UNIQUE_INDEX_EXT,
@@ -339,6 +350,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   private            FileChannel                               lockFileIOChannel;
   private            FileLock                                  lockFileLock;
   private final      RecordEventsRegistry                      events                    = new RecordEventsRegistry();
+  private final      RecordVersioning                          versioning                = new RecordVersioning(this);
   private final      ConcurrentHashMap<String, QueryEngine>    reusableQueryEngines      = new ConcurrentHashMap<>();
   private final      ConcurrentHashMap<String, Object>         globalVariables           = new ConcurrentHashMap<>();
   private            TRANSACTION_ISOLATION_LEVEL               transactionIsolationLevel = TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
@@ -691,7 +703,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    */
   @Override
   public void countRecordsRead(final long count) {
-    stats.readRecord.addAndGet(count);
+    stats.readRecord.add(count);
   }
 
   @Override
@@ -1148,7 +1160,21 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (user == null)
       return;
 
-    if (user.requestAccessOnFile(fileId, access))
+    // SPORK S14: the last GRANTED (file, access) verdict of this user is kept on the thread's context, so a hydrate of a thousand
+    // records of one bucket asks the user once. It is kept with the user's access version, read BEFORE asking, so any change of
+    // the user's permissions forgets it at the next check, rebind or not. A denial is never kept, binding a user forgets the
+    // verdict, and a user without an access version is asked every time
+    final Object accessVersion = user.getAccessVersion();
+    if (accessVersion != null) {
+      final long fileAccess = ((long) fileId << 8) | access.ordinal();
+      if (dbContext.isFileAccessGranted(user, accessVersion, fileAccess))
+        return;
+
+      if (user.requestAccessOnFile(fileId, access)) {
+        dbContext.rememberFileAccessGranted(user, accessVersion, fileAccess);
+        return;
+      }
+    } else if (user.requestAccessOnFile(fileId, access))
       return;
 
     String resource = "file '" + schema.getFileById(fileId).getName() + "'";
@@ -1231,7 +1257,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public Record lookupByRID(final RID rid, final boolean loadContent) {
-    stats.readRecord.incrementAndGet();
+    stats.readRecord.increment();
 
     if (rid == null)
       throw new IllegalArgumentException("Record id is null");
@@ -1281,6 +1307,158 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     });
   }
 
+  /** Batches of this many positions or more are hydrated through the packed sort; a RID list too large to pack falls back. */
+  private static final int  LOOKUP_BATCH_INDEX_BITS = 22;
+  private static final long LOOKUP_BATCH_MAX_POSITION = 1L << (Long.SIZE - 1 - LOOKUP_BATCH_INDEX_BITS);
+
+  /**
+   * Batched hydration (SPORK L1): what one {@link #lookupByRID(RID, boolean)} per RID answers, for the whole set at once, with
+   * the read lock taken once, the RIDs grouped by (bucket, page), the pages this call will miss read in parallel on the page
+   * prefetch pool and every page read once however many of the RIDs it holds. A cold 500-record hydrate is 500 device round
+   * trips one after the other through the single lookup and a few dozen in flight at once through this one.
+   * <p>
+   * The order is the caller's. A RID the transaction holds is answered from the transaction, as the single lookup does;
+   * without {@code loadContent} under {@code READ_COMMITTED} the answer is the same lazy shell, but only for a record that
+   * exists: the slot is read (the pages batched as above) and nothing is copied, where the single lookup hands a shell out
+   * unchecked and a missing record surfaced only when the shell was loaded (#4643). Where the single lookup raises
+   * {@code RecordNotFoundException} - a deleted record, a position past its bucket, a bucket that no longer exists - the
+   * entry is {@code null}, and so it is for a record an after-read event filtered away. A {@code null} RID is a {@code null}
+   * entry. A record the batch could not load (a broken chunk chain, a chain that kept moving under the read) is answered by
+   * the single lookup: without content its lazy shell, never walking the chain, and with content the exception the single
+   * lookup raises.
+   * <p>
+   * The grouping is two primitive sorts and no objects: the input indexes packed under their bucket id, then the positions
+   * of each bucket's run packed over their index in the run. A list whose shape does not fit the packing (over 4M RIDs, a
+   * position past 2^41) is hydrated one lookup at a time instead, so no input is refused.
+   */
+  @Override
+  public Record[] lookupByRIDs(final RID[] rids, final boolean loadContent) {
+    if (rids == null)
+      throw new IllegalArgumentException("Record ids are null");
+
+    stats.readRecord.add(rids.length);
+    getPageManager().incrementBatchedRecordLookups();
+
+    return executeInReadLock(() -> {
+      checkDatabaseIsOpen();
+
+      final TransactionContext tx = getTransaction();
+      // FORCE LOAD OF CONTENT TO GUARANTEE THE LOADING OF MULTI-PAGE RECORD INTO THE TX CONTEXT, AS lookupByRID DOES
+      final boolean loadRecordContent = loadContent || tx.getIsolationLevel() == TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ;
+      final Record[] records = new Record[rids.length];
+
+      // 1. THE TRANSACTION'S OWN RECORDS; THE REST IS PACKED (bucket << 32 | index) FOR THE SORT BELOW
+      final long[] byBucket = new long[rids.length];
+      int pending = 0;
+      for (int i = 0; i < rids.length; i++) {
+        final RID rid = rids[i];
+        if (rid == null)
+          continue;
+
+        final Record inTransaction = tx.getRecordFromCache(rid);
+        if (inTransaction != null) {
+          records[i] = inTransaction;
+          continue;
+        }
+
+        if (rid.getBucketId() < 0 || rid.getPosition() < 0)
+          // NO RECORD LIVES THERE: A NULL ENTRY. A NEGATIVE POSITION WOULD ALSO BREAK THE PACKING BELOW (review m2)
+          continue;
+
+        if (rid.getPosition() >= LOOKUP_BATCH_MAX_POSITION || rids.length >= (1 << LOOKUP_BATCH_INDEX_BITS)) {
+          // A SHAPE THE PACKING CANNOT HOLD: ONE LOOKUP AT A TIME FOR THE WHOLE LIST
+          lookupOneByOne(rids, records, loadRecordContent);
+          return records;
+        }
+        byBucket[pending++] = ((long) rid.getBucketId() << 32) | i;
+      }
+      if (pending == 0)
+        return records;
+
+      Arrays.sort(byBucket, 0, pending);
+
+      // 2. PER BUCKET: THE POSITIONS SORTED, ONE PAGE READ PER DISTINCT PAGE, THE MISSES PREFETCHED TOGETHER
+      final long[] byPosition = new long[pending];
+      final long[] positions = new long[pending];
+      // RAISED BY getRecords FOR A RECORD IT COULD NOT LOAD, CLEARED HERE AS EACH IS ANSWERED, SO ONE ARRAY SERVES EVERY BUCKET
+      final boolean[] unloaded = new boolean[pending];
+      for (int runStart = 0; runStart < pending; ) {
+        final int bucketId = (int) (byBucket[runStart] >>> 32);
+        int runEnd = runStart + 1;
+        while (runEnd < pending && (int) (byBucket[runEnd] >>> 32) == bucketId)
+          ++runEnd;
+        final int run = runEnd - runStart;
+
+        // A dangling RID can reference a bucket that no longer exists: the records simply do not exist (#4501)
+        final LocalBucket bucket = schema.getBucketById(bucketId, false);
+        if (bucket != null) {
+          final DocumentType type = schema.getTypeByBucketId(bucketId);
+          for (int k = 0; k < run; k++) {
+            final int index = (int) byBucket[runStart + k];
+            byPosition[k] = (rids[index].getPosition() << LOOKUP_BATCH_INDEX_BITS) | k;
+          }
+          Arrays.sort(byPosition, 0, run);
+          for (int k = 0; k < run; k++)
+            positions[k] = byPosition[k] >>> LOOKUP_BATCH_INDEX_BITS;
+
+          final Binary[] contents = bucket.getRecords(positions, 0, run, unloaded);
+
+          for (int k = 0; k < run; k++) {
+            final Binary content = contents[k];
+            if (content == null) {
+              if (unloaded[k]) {
+                unloaded[k] = false;
+                final int index = (int) byBucket[runStart + (int) (byPosition[k] & ((1 << LOOKUP_BATCH_INDEX_BITS) - 1))];
+                // THE SINGLE LOOKUP'S VERDICT FOR THIS RECORD, WHATEVER IT IS
+                records[index] = lookupOne(rids[index], loadRecordContent);
+              }
+              continue;
+            }
+            final int index = (int) byBucket[runStart + (int) (byPosition[k] & ((1 << LOOKUP_BATCH_INDEX_BITS) - 1))];
+            final RID rid = rids[index];
+            if (!loadRecordContent && type != null) {
+              // THE RECORD EXISTS: ITS LAZY SHELL, AS lookupByRID(rid, false) ANSWERS, WITHOUT COPYING THE CONTENT IN HAND
+              final Record shell = recordFactory.newImmutableRecord(wrappedDatabaseInstance, type, rid, type.getType());
+              if (shell instanceof ImmutableDocument document)
+                document.setReadInTransaction(tx.getBeginSequence());
+              records[index] = shell;
+              continue;
+            }
+            Record record = recordFactory.newImmutableRecord(wrappedDatabaseInstance, type, rid, content.copyOfContent(), null);
+            // #8610: recorded before the read events run, which may hand back another record
+            if (record instanceof ImmutableDocument document)
+              document.setReadInTransaction(tx.getBeginSequence());
+            records[index] = invokeAfterReadEvents(record);
+          }
+        }
+        runStart = runEnd;
+      }
+      return records;
+    });
+  }
+
+  /** The fallback of {@link #lookupByRIDs}: the single lookup per RID, with its exceptions turned into {@code null} entries. */
+  private void lookupOneByOne(final RID[] rids, final Record[] records, final boolean loadContent) {
+    for (int i = 0; i < rids.length; i++) {
+      final RID rid = rids[i];
+      if (rid == null || records[i] != null || rid.getBucketId() < 0 || rid.getPosition() < 0)
+        continue;
+      records[i] = lookupOne(rid, loadContent);
+    }
+  }
+
+  /** One entry of {@link #lookupByRIDs} through the single lookup: a shell only for a record that exists, {@code null} for one that does not. */
+  private Record lookupOne(final RID rid, final boolean loadContent) {
+    try {
+      // A SHELL ONLY FOR A RECORD THAT EXISTS, AS THE BATCHED PATH ANSWERS
+      if (loadContent || existsRecord(rid))
+        return lookupByRID(rid, loadContent);
+    } catch (final RecordNotFoundException e) {
+      // A NULL ENTRY, AS THE BATCHED PATH ANSWERS
+    }
+    return null;
+  }
+
   @Override
   public IndexCursor lookupByKey(final String type, final String keyName, final Object keyValue) {
     return lookupByKey(type, new String[] { keyName }, new Object[] { keyValue });
@@ -1288,7 +1466,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public IndexCursor lookupByKey(final String type, final String[] keyNames, final Object[] keyValues) {
-    stats.readRecord.incrementAndGet();
+    stats.readRecord.increment();
 
     return (IndexCursor) executeInReadLock((Callable<Object>) () -> {
 
@@ -1334,6 +1512,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       callbacks.remove(callback);
       return callbacks.isEmpty() ? null : callbacks;
     });
+  }
+
+  /** Native record versioning: the history of the records of versioned types. */
+  public RecordVersioning getVersioning() {
+    return versioning;
   }
 
   @Override
@@ -1479,11 +1662,14 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
               "Bucket '" + bucketName + "' is internal (purpose=" + bucket.getPurpose() + ") and cannot be written to directly");
       }
 
+      versioning.onCreate(record);
+
       ((RecordInternal) record).setIdentity(bucket.createRecord(record, discardRecordAfter));
 
       final TransactionContext transaction = getTransaction();
       transaction.updateRecordInCache(record);
       transaction.updateBucketRecordDelta(bucket.getFileId(), +1);
+      versioning.afterCreate(record);
 
       // A brand-new edge chunk cannot be edge-append rebased: the committed version of its page does not contain
       // this chunk yet, so replaying appends against it would target the wrong bytes. Exclude the whole page
@@ -1857,6 +2043,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         if (!tx.addUpdatedRecord(record))
           return false;
 
+        // NATIVE VERSIONING: keep the committed image and stamp the new version BEFORE the indexes see the new values. Only the
+        // user-visible path: the engine's own bookkeeping (fireEvents false) is not a new version of the record
+        if (fireEvents)
+          versioning.beforeUpdate(record);
+
         if (record instanceof Document document) {
           // UPDATE THE INDEX IN MEMORY BEFORE UPDATING THE PAGE
           final List<IndexInternal> indexes = indexer.getInvolvedIndexes(document);
@@ -1906,6 +2097,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
             "transaction", e);
       }
     } else {
+      if (fireEvents)
+        versioning.beforeUpdate(record);
       updateRecordNoLock(record, discardRecordAfter);
       countCompletedUpdate(getTransaction(), record);
     }
@@ -2135,6 +2328,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       // the #4932 retry signal, leaving the record undeletable. Scoped to the exact record the caller asked to delete.
       boolean forceBrokenChainDelete = false;
       final boolean tolerateBrokenChain = configuration.getValueAsBoolean(GlobalConfiguration.DELETE_TOLERATE_BROKEN_CHAIN);
+
+      // NATIVE VERSIONING: the committed image goes to the history store while it can still be read
+      versioning.beforeDelete(record);
 
       if (record instanceof Document document) {
         try {
@@ -2470,8 +2666,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         if (!retryPolicy.mayRetry(e))
           throw e;
 
-        if (retry < attempts - 1)
+        if (retry < attempts - 1) {
+          // Issue 5 of the SPORK stress report: the block runs again from the start. This, not the page-conflict
+          // counter (most of whose conflicts a commit-time merge absorbs), is what a conflict costs in re-execution
+          stats.txRetries.incrementAndGet();
           delayBetweenRetries(retry, retryDelayBase, retryDelay);
+        }
 
       } catch (final Throwable e) {
         // #10135: the same ownership rule as the arm above. A call that JOINED the caller's transaction owns nothing,
@@ -2544,6 +2744,14 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   public void setPageVersionReservations(final PageVersionReservations reservations) {
     this.pageVersionReservations = reservations;
+  }
+
+  /**
+   * The page-version conflicts of this database by file, and how many of them a commit-time merge absorbed. See
+   * {@link PageConflictStats}.
+   */
+  public PageConflictStats getPageConflictStats() {
+    return pageConflictStats;
   }
 
   @Override
@@ -4371,6 +4579,32 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     for (Bucket b : schema.getBuckets())
       ((LocalBucket) b).setCachedRecordCount(-1);
 
+    markBm25CountersForRecovery();
+
+    executeCallbacks(CALLBACK_EVENT.DB_NOT_CLOSED);
+
+    // #8626: A SYNC FORCES ONLY THE FILES WRITTEN SINCE THEIR LAST FSYNC, AND A CLEAN CLOSE IS WHAT LEAVES EVERY FILE
+    // SYNCED FOR THE NEXT OPEN. AFTER A CRASH NOTHING IS KNOWN ABOUT WHICH WRITES OF THE DEAD PROCESS REACHED THE DISK
+    // (A PROCESS CRASH LEAVES THEM IN THE OS PAGE CACHE, WHERE A LATER POWER LOSS STILL DROPS THEM), SO EVERY FILE IS
+    // TREATED AS UNSYNCED UNTIL THE FIRST SUCCESSFUL SYNC
+    fileManager.markAllFilesUnsynced();
+
+    final Consumer<LocalDatabase> beforeReplayHook = TEST_BEFORE_RECOVERY_REPLAY_HOOK;
+    if (beforeReplayHook != null)
+      beforeReplayHook.accept(this);
+
+    transactionManager.checkIntegrity();
+    // The first schema load must precede replay to resolve file IDs, but it cannot instantiate an index whose header
+    // is still in the WAL. Reload after replay so those indexes are registered before the database starts serving reads.
+    if (schema.hasUnavailableIndexes()) {
+      schema.load(mode, true, true);
+      markBm25CountersForRecovery();
+    }
+
+
+  }
+
+  private void markBm25CountersForRecovery() {
     // THE SAME FOR THE BM25 CORPUS COUNTERS (ISSUE #10133): THE SCHEMA HOLDS THE PAIR OF ITS LAST SAVE, THE REPLAY RESTORES
     // EVERYTHING COMMITTED AFTER IT. THE DRIFT CHECK ONLY COMPARES DOCUMENT COUNTS, SO A WORKLOAD THAT LEFT THE COUNT WHERE IT WAS
     // (A DOCUMENT REPLACED BY A LONGER ONE) WOULD KEEP THE OLD LENGTH FOREVER: THE FIRST SEARCH RESCANS UNCONDITIONALLY INSTEAD
@@ -4387,19 +4621,6 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           "The BM25 corpus counters of %d full-text index(es) of database '%s' will be recomputed by a full scan at their first search",
           null, bm25Indexes, name);
 
-    executeCallbacks(CALLBACK_EVENT.DB_NOT_CLOSED);
-
-    // #8626: A SYNC FORCES ONLY THE FILES WRITTEN SINCE THEIR LAST FSYNC, AND A CLEAN CLOSE IS WHAT LEAVES EVERY FILE
-    // SYNCED FOR THE NEXT OPEN. AFTER A CRASH NOTHING IS KNOWN ABOUT WHICH WRITES OF THE DEAD PROCESS REACHED THE DISK
-    // (A PROCESS CRASH LEAVES THEM IN THE OS PAGE CACHE, WHERE A LATER POWER LOSS STILL DROPS THEM), SO EVERY FILE IS
-    // TREATED AS UNSYNCED UNTIL THE FIRST SUCCESSFUL SYNC
-    fileManager.markAllFilesUnsynced();
-
-    final Consumer<LocalDatabase> beforeReplayHook = TEST_BEFORE_RECOVERY_REPLAY_HOOK;
-    if (beforeReplayHook != null)
-      beforeReplayHook.accept(this);
-
-    transactionManager.checkIntegrity();
   }
 
   /**
@@ -4508,6 +4729,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           }
           schema.openDeferredTimeSeriesEngines();
         }
+
+        // THE BLOCK-MAX SIDECARS OF THE FULL-TEXT INDEXES ARE DERIVED FILES OUTSIDE THE WAL: ONLY ONCE THE REPLAY ABOVE IS DONE ARE
+        // THE INDEXES WHAT A BUILD MAY SNAPSHOT. AN OUTDATED OR MISSING ONE IS WRITTEN IN THE BACKGROUND, THE FILES OF INDEXES
+        // THAT ARE GONE ARE DELETED
+        if (mode == ComponentFile.MODE.READ_WRITE)
+          LSMTreeFullTextIndex.afterDatabaseOpen(this, schema.getIndexes());
 
         if (security != null)
           security.updateSchema(this);

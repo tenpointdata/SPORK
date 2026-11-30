@@ -1,0 +1,482 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.opencypher.executor.steps;
+
+import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.schema.Type;
+import com.arcadedb.database.Document;
+import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.function.cypher.CypherFunctionHelper;
+import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.OrderByClause;
+import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
+import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.temporal.*;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
+import com.arcadedb.query.sql.executor.AbstractExecutionStep;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.MultiValue;
+import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.serializer.BinaryComparator;
+
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetTime;
+import java.time.ZonedDateTime;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.PriorityQueue;
+
+/**
+ * Execution step for ORDER BY clause.
+ * Sorts results according to specified order by items.
+ * <p>
+ * Example: ORDER BY n.name ASC, n.age DESC
+ * <p>
+ * **Memory Optimization**: When LIMIT is specified, uses Top-K algorithm with a
+ * bounded priority queue (O(K) memory) instead of materializing all results (O(N) memory).
+ * <p>
+ * Without LIMIT: Materializes all N results in memory for sorting.
+ * With LIMIT K: Uses priority queue of size K, keeping only top K results.
+ */
+public class OrderByStep extends AbstractExecutionStep {
+  private final OrderByClause       orderByClause;
+  private final ExpressionEvaluator evaluator;
+  private final Integer             limit; // Downstream LIMIT value for Top-K optimization
+  // THE ROWS BUFFERED, UNDER THE PER-OPERATION CAP AND THE HEAP BUDGET OF ALL THE QUERIES (ISSUES #8585, #8591). ON THE
+  // STEP, NOT ON ITS RESULT SET: THE CLOSE() OF A QUERY REACHES THE STEPS
+  private       OperationHeapLimit  heapLimit;
+
+  public OrderByStep(final OrderByClause orderByClause, final CommandContext context) {
+    this(orderByClause, context, null, null);
+  }
+
+  public OrderByStep(final OrderByClause orderByClause, final CommandContext context,
+                     final CypherFunctionFactory functionFactory) {
+    this(orderByClause, context, functionFactory, null);
+  }
+
+  /**
+   * Creates an OrderByStep with optional LIMIT for Top-K optimization.
+   *
+   * @param orderByClause    ORDER BY clause defining sort order
+   * @param context          command context
+   * @param functionFactory  function factory for expression evaluation
+   * @param limit            downstream LIMIT value (null if no LIMIT present)
+   */
+  public OrderByStep(final OrderByClause orderByClause, final CommandContext context,
+                     final CypherFunctionFactory functionFactory, final Integer limit) {
+    super(context);
+    this.orderByClause = orderByClause;
+    this.evaluator = functionFactory != null ? new ExpressionEvaluator(functionFactory) : null;
+    this.limit = limit;
+  }
+
+  @Override
+  public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
+    checkForPrevious("OrderByStep requires a previous step");
+
+    return new ResultSet() {
+      private List<Result> sortedResults = null;
+      private int          currentIndex  = 0;
+
+      @Override
+      public boolean hasNext() {
+        if (sortedResults == null) {
+          heapLimit = OperationHeapLimit.of(context, "ORDER BY");
+          try {
+            materializeAndSort();
+          } catch (final RuntimeException e) {
+            releaseBuffer();
+            throw e;
+          }
+        }
+        return currentIndex < sortedResults.size();
+      }
+
+      @Override
+      public Result next() {
+        if (!hasNext()) {
+          throw new NoSuchElementException();
+        }
+        final Result result = sortedResults.get(currentIndex++);
+        if (currentIndex == sortedResults.size())
+          // EVERY ROW WAS SERVED: THE BUFFER IS NOT NEEDED ANYMORE, EVEN IF THE CONSUMER KEEPS THE RESULT SET OPEN. THE
+          // STEP DOWNSTREAM MAY STILL HOLD THE LAST PULL BATCH OF THEM (UP TO nRecords ROWS), WHICH NO LIMIT COUNTS
+          releaseBuffer();
+        return result;
+      }
+
+      private void releaseBuffer() {
+        if (sortedResults != null) {
+          currentIndex = 0;
+          sortedResults = Collections.emptyList();
+        }
+        releaseHeap();
+      }
+
+      /**
+       * Materializes all results from previous step and sorts them.
+       * Uses Top-K algorithm with bounded priority queue when LIMIT is present.
+       */
+      private void materializeAndSort() {
+        final long begin = context.isProfiling() ? System.nanoTime() : 0;
+        try {
+          if (context.isProfiling())
+            rowCount++;
+
+          // Top-K optimization: Use bounded priority queue when LIMIT is present
+          if (limit != null && limit > 0 && !orderByClause.isEmpty()) {
+            sortedResults = materializeTopK(limit);
+          } else {
+            // Standard sorting: materialize all results. Pulled at the plan's batch size, as the top-K path below and
+            // the aggregation steps do: Integer.MAX_VALUE made every streaming step upstream - the label scan, the
+            // projection - hold the whole input in its own batch while this step copied it, doubling the heap of the
+            // sort out of sight of both limits on it (issue #8591)
+            sortedResults = new ArrayList<>();
+            final ResultSet prevResults = prev.syncPull(context, nRecords > 0 ? nRecords : 100);
+            // The whole input is consumed inside this one pull: see AggregationStep (issue #9680)
+            final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+            int consumed = 0;
+            while (prevResults.hasNext()) {
+              guard.checkPeriodically(++consumed);
+              final Result row = prevResults.next();
+              sortedResults.add(row);
+              heapLimit.add(sortedResults.size(), row);
+            }
+
+            // Sort results according to ORDER BY clause
+            if (!orderByClause.isEmpty()) {
+              sortedResults.sort(createComparator());
+            }
+          }
+        } finally {
+          if (context.isProfiling())
+            cost += System.nanoTime() - begin;
+        }
+      }
+
+      /**
+       * Top-K algorithm: Maintains a bounded priority queue of size K.
+       * Memory: O(K) instead of O(N) where K << N
+       *
+       * CRITICAL: Pulls results in batches instead of Integer.MAX_VALUE to avoid
+       * causing upstream steps (like OptionalMatchStep) to materialize everything.
+       *
+       * Algorithm:
+       * 1. Create max-heap (priority queue with reversed comparator) of size K
+       * 2. For each input row (pulled in batches):
+       *    - If heap size < K: add row
+       *    - If heap size = K: compare with top element
+       *      - If new row is better (smaller), remove top and add new row
+       *      - Otherwise, discard new row
+       * 3. Extract all K elements and reverse order (heap is max-heap for min-K)
+       *
+       * Example: ORDER BY score DESC LIMIT 10
+       * - Comparator orders DESC (high scores first)
+       * - Reversed comparator creates min-heap (low scores at top)
+       * - Keeps top 10 highest scores, discards rest
+       *
+       * @param k the limit value (top K results to return)
+       * @return list of top K results in correct sort order
+       */
+      private List<Result> materializeTopK(final int k) {
+        final Comparator<Result> comparator = createComparator();
+        // Reverse comparator for max-heap behavior (worst elements at top)
+        final Comparator<Result> reversedComparator = comparator.reversed();
+
+        // Priority queue with reversed comparator: worst elements bubble to top
+        final PriorityQueue<Result> topK = new PriorityQueue<>(Math.min(k + 1, 1000), reversedComparator);
+
+        // Pull all results and maintain a top-K heap
+        final int batchSize = Math.max(1000, k * 10);
+        final ResultSet prevResults = prev.syncPull(context, batchSize);
+        final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+        int consumed = 0;
+
+        while (prevResults.hasNext()) {
+          guard.checkPeriodically(++consumed);
+          final Result row = prevResults.next();
+
+          if (topK.size() < k) {
+            // Haven't reached K elements yet, add unconditionally. Only a LIMIT larger than the cap can make the heap
+            // outgrow it
+            topK.offer(row);
+            heapLimit.add(topK.size(), row);
+          } else {
+            // Heap is full, check if new element is better than worst element
+            final Result worst = topK.peek();
+            if (comparator.compare(row, worst) < 0) {
+              // New row is better than worst row, replace it
+              topK.poll();  // Remove worst
+              topK.offer(row);  // Add new
+              heapLimit.replace(worst, row);
+            }
+            // Otherwise discard the row (it's worse than our current top K)
+          }
+        }
+
+        // The rows kept past the first ones were charged a sampled size and adjusted per replacement: charge exactly
+        // what the heap holds now
+        heapLimit.rechargeAll(topK);
+
+        // Extract results from heap and reverse to get correct sort order
+        final List<Result> results = new ArrayList<>(topK.size());
+        while (!topK.isEmpty()) {
+          results.add(topK.poll());
+        }
+
+        // Heap extracts in reverse order, so reverse the list to get correct order
+        Collections.reverse(results);
+
+        return results;
+      }
+
+      /**
+       * Creates a comparator based on ORDER BY items.
+       */
+      private Comparator<Result> createComparator() {
+        return (r1, r2) -> {
+          for (final OrderByClause.OrderByItem item : orderByClause.getItems()) {
+            final Object v1 = extractValue(r1, item);
+            final Object v2 = extractValue(r2, item);
+
+            final int comparison = compareValues(v1, v2);
+            if (comparison != 0) {
+              return item.isAscending() ? comparison : -comparison;
+            }
+          }
+          return 0;
+        };
+      }
+
+      private Object extractValue(final Result result, final OrderByClause.OrderByItem item) {
+        // First check if the expression text matches a property name in the result
+        // This handles ORDER BY on aliased/computed columns (e.g., count(*), n.division)
+        final String expression = item.getExpression();
+        // A projected column already holds what its Cypher expression evaluated to - a property read restored its
+        // temporal there - so a String in it IS a string: sniffing it again turned a declared STRING "P10D" (or a
+        // string literal) into a duration and sorted it as one (issue #8384)
+        if (expression != null && result.getPropertyNames().contains(expression))
+          return convertFromStorage(result.getProperty(expression));
+
+        // If we have a parsed Expression AST, use ExpressionEvaluator for full expression support
+        final Expression exprAST = item.getExpressionAST();
+        if (exprAST != null && evaluator != null)
+          return evaluator.evaluate(exprAST, result, context);
+        if (expression.contains(".")) {
+          final String[] parts = expression.split("\\.", 2);
+          final Object obj = result.getProperty(parts[0]);
+          if (obj == null)
+            return null;
+
+          if (obj instanceof Vertex || obj instanceof Edge) {
+            // The same read a property access makes: a temporal text a release before the native types wrote is
+            // restored on a database that predates them (issue #9636)
+            return convertFromStorage(TemporalUtil.convertFromStorage((Document) obj, parts[1]));
+          }
+        }
+
+        return convertFromStorage(result.getProperty(expression));
+      }
+
+      /**
+       * Convert ArcadeDB-stored values back to Cypher temporal types for proper comparison.
+       * Duration, LocalTime, and Time are stored as Strings because ArcadeDB
+       * doesn't have native binary types for them.
+       */
+      private static Object convertFromStorage(final Object value) {
+        // Fast path: common non-temporal types don't need conversion
+        if (value == null || value instanceof Number || value instanceof Boolean)
+          return value;
+
+        // Handle single values - check temporal types before collections
+        if (value instanceof LocalDate ld)
+          return new CypherDate(ld);
+        if (value instanceof LocalDateTime ldt)
+          return new CypherLocalDateTime(ldt);
+        // The native types of the other Cypher temporals (issue #8572)
+        if (value instanceof OffsetTime || value instanceof LocalTime || value instanceof ZonedDateTime || value instanceof CypherDuration)
+          return TemporalUtil.convertFromStorage(value);
+
+        // Handle collections (lists/arrays of temporal values)
+        if (value instanceof Collection<?> collection) {
+          final List<Object> converted = new ArrayList<>(collection.size());
+          for (final Object item : collection) {
+            converted.add(convertFromStorage(item));
+          }
+          return converted;
+        }
+        if (value instanceof Object[] array) {
+          final Object[] converted = new Object[array.length];
+          for (int i = 0; i < array.length; i++) {
+            converted[i] = convertFromStorage(array[i]);
+          }
+          return converted;
+        }
+
+        return value;
+      }
+
+      /**
+       * Compares two values for sorting.
+       * In Cypher, null is considered the largest value: nulls sort last in ASC, first in DESC.
+       * NaN sorts between null and all other values.
+       * Type ordering: Map < Node < Relationship < List < Path < Temporal < String < Boolean < Number
+       */
+      @SuppressWarnings({"unchecked", "rawtypes"})
+      private int compareValues(final Object v1, final Object v2) {
+        if (v1 == null && v2 == null)
+          return 0;
+        if (v1 == null)
+          return 1; // null is the largest value
+        if (v2 == null)
+          return -1;
+
+        // Handle NaN: NaN sorts just before null
+        final boolean nan1 = v1 instanceof Double && Double.isNaN((Double) v1) ||
+            v1 instanceof Float && Float.isNaN((Float) v1);
+        final boolean nan2 = v2 instanceof Double && Double.isNaN((Double) v2) ||
+            v2 instanceof Float && Float.isNaN((Float) v2);
+        if (nan1 && nan2) return 0;
+        if (nan1) return 1;
+        if (nan2) return -1;
+
+        // Compare lists element-by-element. An array that is not a BINARY value is a sequence, ordered like the list of its elements
+        // (issue #10380)
+        if ((v1 instanceof List || MultiValue.isSequenceArray(v1)) && (v2 instanceof List || MultiValue.isSequenceArray(v2))) {
+          final List<?> l1 = MultiValue.getMultiValueAsList(v1);
+          final List<?> l2 = MultiValue.getMultiValueAsList(v2);
+          final int minSize = Math.min(l1.size(), l2.size());
+          for (int i = 0; i < minSize; i++) {
+            final int cmp = compareValues(l1.get(i), l2.get(i));
+            if (cmp != 0) return cmp;
+          }
+          return Integer.compare(l1.size(), l2.size());
+        }
+
+        // Compare booleans: false < true
+        if (v1 instanceof Boolean && v2 instanceof Boolean)
+          return Boolean.compare((Boolean) v1, (Boolean) v2);
+
+        // Temporal values of one type compare by value, of two types by the rank of the type: DATETIME < LOCAL DATETIME < DATE
+        // < TIME < LOCAL TIME < DURATION, never by content across types (issue #10200)
+        if (v1 instanceof CypherTemporalValue t1 && v2 instanceof CypherTemporalValue t2) {
+          final int rank1 = CypherFunctionHelper.temporalTypeRank(t1);
+          final int rank2 = CypherFunctionHelper.temporalTypeRank(t2);
+          return rank1 != rank2 ? Integer.compare(rank1, rank2) : t1.compareTo(t2);
+        }
+
+        // Strings sort by code point, the order an index holds them in, which lets a plan read them from one in place of
+        // this sort (issue #8422)
+        if (v1 instanceof String s1 && v2 instanceof String s2)
+          return BinaryComparator.compareStrings(s1, s2);
+
+        // BINARY values sort by their bytes, unsigned, as SQL and the index order them. A byte[] is not Comparable, and its
+        // toString() is the identity of the array, which changes with every load of the record (issue #10195)
+        if (v1 instanceof byte[] b1 && v2 instanceof byte[] b2)
+          return BinaryComparator.compareBytes(b1, b2);
+
+        // Same-type Comparable comparison
+        if (v1.getClass().equals(v2.getClass()) && v1 instanceof Comparable) {
+          try {
+            return ((Comparable) v1).compareTo(v2);
+          } catch (final ClassCastException e) {
+            // Fall through
+          }
+        }
+
+        // Cross-type number comparison. A Float goes through its decimal form so the ordering agrees with what
+        // ComparisonExpression answers for the same pair, rather than ordering on the rounding error (issue #7609).
+        if (v1 instanceof Number number1 && v2 instanceof Number number2)
+          return Double.compare(toComparableDouble(number1), toComparableDouble(number2));
+
+        // Different types: order by type rank
+        final int rank1 = typeRank(v1);
+        final int rank2 = typeRank(v2);
+        if (rank1 != rank2)
+          return Integer.compare(rank1, rank2);
+
+        // One temporal type, one side a native java.time / java.util.Date value: compared as Cypher values, as min() and max()
+        // compare them, rather than through a Comparable that cannot take the other class
+        if (CypherFunctionHelper.isTemporalTypeRank(rank1))
+          return ((CypherTemporalValue) TemporalUtil.fromCoreJavaType(v1)).compareTo((CypherTemporalValue) TemporalUtil.fromCoreJavaType(v2));
+
+        // Same rank, try Comparable
+        if (v1 instanceof Comparable && v2 instanceof Comparable) {
+          try {
+            return ((Comparable) v1).compareTo(v2);
+          } catch (final ClassCastException e) {
+            // Fall through
+          }
+        }
+
+        return v1.toString().compareTo(v2.toString());
+      }
+
+      /**
+       * The Cypher order of types, shared with min() and max() through {@link CypherFunctionHelper#cypherTypeRank(Object)} so
+       * the two cannot drift apart. A value Cypher has no type for sorts after every other one.
+       */
+      private int typeRank(final Object v) {
+        final int rank = CypherFunctionHelper.cypherTypeRank(v);
+        return rank == CypherFunctionHelper.TYPE_RANK_PATH_OR_OTHER && !(v instanceof TraversalPath) ? Integer.MAX_VALUE : rank;
+      }
+
+      @Override
+      public void close() {
+        releaseBuffer();
+        OrderByStep.this.close();
+      }
+    };
+  }
+
+  private void releaseHeap() {
+    if (heapLimit != null)
+      heapLimit.release();
+  }
+
+  @Override
+  public void close() {
+    releaseHeap();
+    super.close();
+  }
+
+  /**
+   * Widens a number for ordering, reading a {@link Float} through its decimal form. See {@link Type#widenFloat}.
+   *
+   * @param value the operand (never {@code null})
+   *
+   * @return the operand as a double
+   */
+  private static double toComparableDouble(final Number value) {
+    return value instanceof Float float1 ? Type.widenFloat(float1) : value.doubleValue();
+  }
+
+}

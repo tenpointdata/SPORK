@@ -1,0 +1,574 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.server.gremlin;
+
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.gremlin.ArcadeGraph;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.sql.executor.QueryAdmissionGate;
+import com.arcadedb.server.ArcadeDBServer;
+import org.apache.tinkerpop.gremlin.groovy.engine.GremlinExecutor;
+import org.apache.tinkerpop.gremlin.jsr223.GremlinScriptEngine;
+import org.apache.tinkerpop.gremlin.jsr223.GremlinScriptEngineManager;
+import org.apache.tinkerpop.gremlin.process.traversal.TraversalSource;
+import org.apache.tinkerpop.gremlin.server.GraphManager;
+import org.apache.tinkerpop.gremlin.server.Settings;
+import org.apache.tinkerpop.gremlin.structure.Graph;
+import org.apache.tinkerpop.gremlin.structure.Transaction;
+import org.apache.tinkerpop.gremlin.util.Tokens;
+import org.apache.tinkerpop.gremlin.util.message.RequestMessage;
+
+import javax.script.Bindings;
+import javax.script.ScriptContext;
+import javax.script.SimpleBindings;
+
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
+import java.util.logging.Level;
+
+/**
+ * Custom GraphManager for ArcadeDB that supports dynamic, on-demand registration
+ * of databases as Gremlin graphs. When a client requests a graph/traversal source
+ * by database name, this manager checks if the database exists in ArcadeDBServer
+ * and automatically registers it.
+ * <p>
+ * This enables ArcadeDB's multi-database architecture to work seamlessly with
+ * Gremlin Server without requiring static configuration of each database.
+ */
+public class ArcadeGraphManager implements GraphManager {
+
+  private static ArcadeDBServer serverInstance;
+
+  // THE QUERY ADMISSION SLOT (ISSUE #9518) OF THE REQUEST THE CURRENT gremlinPool THREAD EVALUATES. TINKERPOP CALLS
+  // beforeQueryStart, onQuerySuccess AND onQueryError ON THAT THREAD, AROUND THE EVALUATION
+  private static final ThreadLocal<QueryAdmissionGate.Ticket> ADMISSION = new ThreadLocal<>();
+  /** The registry entry of the request this thread evaluates (issue #9689). */
+  private static final ThreadLocal<RunningQuery>              RUNNING   = new ThreadLocal<>();
+  /** Who sent the request this thread evaluates, published by {@link GremlinPrincipalPropagatingExecutorService}. */
+  private static final ThreadLocal<String>                    USER      = new ThreadLocal<>();
+
+  // THE GLOBAL BINDINGS OF THE GREMLIN EXECUTOR, ONCE THE SERVER HAS BUILT THEM (#9147)
+  private volatile    Bindings               scriptGlobals;
+  private final Map<String, Graph>           graphs           = new ConcurrentHashMap<>();
+  private final Map<String, TraversalSource> traversalSources = new ConcurrentHashMap<>();
+  // Targets the 'g' alias has already been announced for, see announceAliasMappingLevel().
+  private final Set<String>                  announcedAliasTargets = ConcurrentHashMap.newKeySet();
+
+  public ArcadeGraphManager(final Settings settings) {
+    // Settings can define pre-configured graphs, but we primarily use dynamic registration
+    if (settings.graphs != null) {
+      settings.graphs.forEach((name, path) ->
+        // For pre-configured graphs, we'll create them on first access
+        LogManager.instance().log(this, Level.INFO,
+            "Graph '%s' configured in settings - will be created on first access", name));
+    }
+  }
+
+  /**
+   * Sets the ArcadeDBServer instance to be used for database lookups.
+   * This must be called before the GraphManager is used.
+   */
+  public static void setServer(final ArcadeDBServer server) {
+    serverInstance = server;
+  }
+
+  @Override
+  public Set<String> getGraphNames() {
+    return graphs.keySet();
+  }
+
+  @Override
+  public Graph getGraph(final String graphName) {
+    Graph graph = graphs.get(graphName);
+    if (graph == null || isStale(graph)) {
+      graph = getOrCreateArcadeGraph(graphName);
+    }
+    bindRequestPrincipal(graph);
+    return graph;
+  }
+
+  /**
+   * The request this thread runs reaches {@code graph}: its principal is bound on the graph's database, which may have been opened
+   * after the request started (issue #11068), by this request or by another one. A no-op for a database already bound.
+   */
+  private static void bindRequestPrincipal(final Graph graph) {
+    if (graph instanceof ArcadeGraph arcadeGraph && arcadeGraph.getDatabase() instanceof DatabaseInternal database)
+      GremlinPrincipalPropagatingExecutorService.bindRequestPrincipal(database);
+  }
+
+  @Override
+  public void putGraph(final String graphName, final Graph graph) {
+    graphs.put(graphName, graph);
+    syncScriptGlobal(graphName);
+  }
+
+  @Override
+  public Set<String> getTraversalSourceNames() {
+    // Return both registered traversal sources and available databases
+    // This is needed because validateTraversalSourceAlias checks this set
+    // before calling getTraversalSource. Open or not (issue #11068): a database closed for idleness, or not opened at
+    // startup, is opened by getTraversalSource, and 'g' keeps naming the same database whichever databases are open now
+    final Set<String> names = new HashSet<>(traversalSources.keySet());
+    if (serverInstance != null) {
+      names.addAll(serverInstance.getAvailableDatabaseNames());
+      // Also include "g" alias for script-based queries
+      if (!serverInstance.getAvailableDatabaseNames().isEmpty()) {
+        names.add("g");
+      }
+    }
+    return names;
+  }
+
+  /**
+   * Resolves a Gremlin traversal-source alias to the actual ArcadeDB database name. The special alias
+   * {@code "g"} maps to the default database ("graph" if present, otherwise the first available one),
+   * mirroring {@link #getTraversalSource(String)}. Any other alias is the database name itself. This is
+   * the single source of truth for alias resolution so the authorization gate
+   * ({@code ArcadeGremlinAuthorizer}) and the graph lookup always agree on the target database.
+   */
+  public static String resolveDatabaseName(final String traversalSourceName) {
+    if ("g".equals(traversalSourceName) && serverInstance != null) {
+      final Set<String> dbNames = serverInstance.getAvailableDatabaseNames();
+      if (!dbNames.isEmpty())
+        return dbNames.contains("graph") ? "graph" : dbNames.iterator().next();
+    }
+    return traversalSourceName;
+  }
+
+  /**
+   * The level the {@code 'g'} alias mapping is announced at: {@link Level#INFO} the first time this manager resolves
+   * the alias onto {@code dbName}, {@link Level#FINE} for every later query that resolves onto the same database.
+   * <p>
+   * The mapping is a property of the deployment, not of the request: a driver whose {@code traversal_source} is left
+   * at the gremlinpython default resolves it identically on every single query, so announcing it per query turned a
+   * one-off "this is where 'g' points" note into an INFO line per query and flooded the server log (issue #7230).
+   * The first occurrence is still the useful one - it is what tells an operator which database an unqualified
+   * traversal reaches - so it keeps INFO rather than the DEBUG the report asked for, and only the repetitions are
+   * demoted.
+   * <p>
+   * Keyed on the resolved database rather than latched once, so a mapping that later resolves ONTO A DIFFERENT
+   * database - the default database was dropped, or a database sorting ahead of it was created - is announced again
+   * instead of changing silently. The set is bounded by the number of databases the server hosts.
+   */
+  Level announceAliasMappingLevel(final String dbName) {
+    return announcedAliasTargets.add(dbName) ? Level.INFO : Level.FINE;
+  }
+
+  @Override
+  public TraversalSource getTraversalSource(final String traversalSourceName) {
+    final String dbName = resolveDatabaseName(traversalSourceName);
+
+    if (!dbName.equals(traversalSourceName))
+      LogManager.instance().log(this, announceAliasMappingLevel(dbName), "Mapping 'g' alias to database '%s'", dbName);
+
+    // Return the cached traversal source only when the graph it wraps is still open. If the
+    // underlying database was closed and reopened (see getOrCreateArcadeGraph) the cached source
+    // targets a closed LocalDatabase and every traversal would fail with DatabaseIsClosedException,
+    // so it must be rebuilt against the reopened database (issue #5307).
+    TraversalSource ts = traversalSources.get(traversalSourceName);
+    if (ts != null && !isStale(graphs.get(dbName))) {
+      bindRequestPrincipal(ts.getGraph());
+      return ts;
+    }
+
+    // Try to (re)create from database
+    final Graph graph = getOrCreateArcadeGraph(dbName);
+    if (graph != null) {
+      ts = graph.traversal();
+      traversalSources.put(traversalSourceName, ts);
+      syncScriptGlobal(traversalSourceName);
+      bindRequestPrincipal(graph);
+    } else
+      ts = null;
+
+    return ts;
+  }
+
+  @Override
+  public void putTraversalSource(final String tsName, final TraversalSource ts) {
+    traversalSources.put(tsName, ts);
+    syncScriptGlobal(tsName);
+  }
+
+  @Override
+  public TraversalSource removeTraversalSource(final String tsName) {
+    final TraversalSource removed = traversalSources.remove(tsName);
+    syncScriptGlobal(tsName);
+    return removed;
+  }
+
+  @Override
+  public Graph removeGraph(final String graphName) {
+    final Graph graph = graphs.remove(graphName);
+    traversalSources.remove(graphName);
+    syncScriptGlobal(graphName);
+    // A database that goes away takes its announcement with it, so should 'g' ever be resolved back onto a database
+    // by this name again it is announced rather than mapped silently (issue #7230).
+    announcedAliasTargets.remove(graphName);
+    if (graph instanceof ArcadeGraph) {
+      try {
+        ((ArcadeGraph) graph).close();
+      } catch (final Exception e) {
+        LogManager.instance().log(this, Level.WARNING,
+            "Error closing ArcadeGraph for '%s': %s", graphName, e.getMessage());
+      }
+    }
+    return graph;
+  }
+
+  @Override
+  public Bindings getAsBindings() {
+    // Ensure 'g' is available for script-based queries before returning bindings
+    if (!traversalSources.containsKey("g") && serverInstance != null) {
+      final Set<String> dbNames = serverInstance.getAvailableDatabaseNames();
+      if (!dbNames.isEmpty()) {
+        // This will create and cache the traversal source for 'g'
+        getTraversalSource("g");
+      }
+    }
+
+    final Bindings bindings = new SimpleBindings();
+    graphs.forEach(bindings::put);
+    traversalSources.forEach(bindings::put);
+    return bindings;
+  }
+
+  /**
+   * The value a script sees for a global name, read when the script runs (issue #9147): the traversal source registered under
+   * the name, else the graph, with {@code g} registered on first use once a database exists. A graph or traversal source whose
+   * database is no longer open is replaced, or dropped when the database is gone. No allocation on the common path.
+   */
+  Object getScriptBinding(final String name) {
+    TraversalSource ts = traversalSources.get(name);
+    if (ts != null && isStale(ts.getGraph()))
+      ts = null;
+    if (ts == null && "g".equals(name) && serverInstance != null && !serverInstance.getAvailableDatabaseNames().isEmpty())
+      ts = getTraversalSource(name);
+    if (ts != null) {
+      bindRequestPrincipal(ts.getGraph());
+      return ts;
+    }
+
+    final Graph graph = graphs.get(name);
+    if (graph == null || isStale(graph))
+      return null;
+    bindRequestPrincipal(graph);
+    return graph;
+  }
+
+  /** The names a script can see: every registered graph and traversal source, and {@code g} once a database exists. */
+  Set<String> getScriptBindingNames() {
+    final Set<String> names = new HashSet<>(graphs.keySet());
+    names.addAll(traversalSources.keySet());
+    if (getScriptBinding("g") != null)
+      names.add("g");
+    return names;
+  }
+
+  /** Mirrors the registration state of a name into the executor's own copy of the global bindings, which lambda bytecode requests read. */
+  private void syncScriptGlobal(final String name) {
+    final Bindings copy = scriptGlobals;
+    if (copy == null)
+      return;
+    Object value = traversalSources.get(name);
+    if (value == null)
+      value = graphs.get(name);
+    if (value == null)
+      copy.remove(name);
+    else
+      copy.put(name, value);
+  }
+
+  /**
+   * Replaces the global bindings of the given script engines with {@link LiveScriptBindings}, so a script sees the databases
+   * created after the server started (issue #9147). TinkerPop evaluates every script against a copy of {@link #getAsBindings()}
+   * taken once, while the server starts, and that copy stays the executor's own: a lambda bytecode request still reads its
+   * traversal source from it. It is kept current from here on, as graphs are registered and removed.
+   */
+  public void bindScriptEnginesLive(final GremlinExecutor executor, final Collection<String> engineNames) {
+    final GremlinScriptEngineManager manager = executor.getScriptEngineManager();
+    final Bindings base = manager.getBindings();
+    final Bindings live = new LiveScriptBindings(base, this);
+    scriptGlobals = base;
+    for (final String name : getAsBindings().keySet())
+      syncScriptGlobal(name);
+    manager.setBindings(live);
+    for (final String engineName : engineNames) {
+      final GremlinScriptEngine engine = manager.getEngineByName(engineName);
+      if (engine != null)
+        engine.setBindings(live, ScriptContext.GLOBAL_SCOPE);
+    }
+  }
+
+  @Override
+  public void rollbackAll() {
+    graphs.values().forEach(graph -> {
+      if (graph.features().graph().supportsTransactions() && graph.tx().isOpen()) {
+        graph.tx().rollback();
+      }
+    });
+  }
+
+  @Override
+  public void rollback(final Set<String> graphSourceNamesToCloseTxOn) {
+    closeTx(graphSourceNamesToCloseTxOn, Transaction.Status.ROLLBACK);
+  }
+
+  @Override
+  public void commitAll() {
+    graphs.values().forEach(graph -> {
+      if (graph.features().graph().supportsTransactions() && graph.tx().isOpen()) {
+        graph.tx().commit();
+      }
+    });
+  }
+
+  @Override
+  public void commit(final Set<String> graphSourceNamesToCloseTxOn) {
+    closeTx(graphSourceNamesToCloseTxOn, Transaction.Status.COMMIT);
+  }
+
+  @Override
+  public Graph openGraph(final String graphName, final Function<String, Graph> supplier) {
+    Graph graph = graphs.get(graphName);
+    if (graph != null) {
+      return graph;
+    }
+
+    // First try our dynamic creation
+    graph = getOrCreateArcadeGraph(graphName);
+    if (graph != null) {
+      return graph;
+    }
+
+    // Fall back to supplier if provided
+    if (supplier != null) {
+      graph = supplier.apply(graphName);
+      if (graph != null) {
+        graphs.put(graphName, graph);
+      }
+    }
+    return graph;
+  }
+
+  /**
+   * Creates or retrieves an ArcadeGraph for the given database name.
+   */
+  private synchronized Graph getOrCreateArcadeGraph(final String databaseName) {
+    if (serverInstance == null) {
+      LogManager.instance().log(this, Level.WARNING,
+          "ArcadeDBServer not set in ArcadeGraphManager. Cannot dynamically register database '%s'", databaseName);
+      return null;
+    }
+
+    // Check if already created
+    Graph graph = graphs.get(databaseName);
+    if (graph != null) {
+      if (!isStale(graph))
+        return graph;
+
+      // The cached ArcadeGraph wraps a ServerDatabase whose LocalDatabase has been closed and
+      // reopened by ArcadeDBServer.getDatabase() (which swaps in a brand new ServerDatabase). Evict
+      // the stale wrapper - along with any traversal source derived from it - so it is rebuilt below
+      // against the reopened database instead of failing forever with DatabaseIsClosedException.
+      LogManager.instance().log(this, Level.INFO,
+          "Evicting stale Gremlin graph for database '%s' after its underlying database was reopened", databaseName);
+      evictGraph(databaseName, graph);
+    }
+
+    // Check if database exists, open or not (issue #11068): one closed for idleness, or not opened at startup, is opened below
+    if (!serverInstance.isDatabaseAvailable(databaseName)) {
+      LogManager.instance().log(this, Level.FINE,
+          "Database '%s' does not exist in ArcadeDBServer", databaseName);
+      return null;
+    }
+
+    try {
+      // Create ArcadeGraph wrapper for the database.
+      // Use openShared so that ArcadeGraph.close() does not close the server-managed database.
+      // The graph a Gremlin client names is resolved for the client, like every other protocol (issue #10802): a name an operator
+      // has taken away (a 'close database', a restore in progress) is not opened for it
+      final ArcadeGraph arcadeGraph = ArcadeGraph.openShared(serverInstance.getDatabaseForClient(databaseName));
+      graphs.put(databaseName, arcadeGraph);
+      traversalSources.put(databaseName, arcadeGraph.traversal());
+      syncScriptGlobal(databaseName);
+
+      LogManager.instance().log(this, Level.INFO,
+          "Dynamically registered database '%s' as Gremlin graph", databaseName);
+
+      return arcadeGraph;
+    } catch (final Exception e) {
+      LogManager.instance().log(this, Level.SEVERE,
+          "Failed to create ArcadeGraph for database '%s': %s", databaseName, e.getMessage());
+      return null;
+    }
+  }
+
+  /**
+   * The server deregistered {@code databaseName} - closed for idleness, by {@code close database}, dropped (issue #11068): its
+   * graph and every traversal source over it, the {@code g} alias included, leave the manager AND the executor's own copy of the
+   * global bindings. That copy is what a script request's bindings are built from, ahead of the live ones, so a traversal source
+   * left in it over the closed instance answered every later script with the closed database's error instead of letting the
+   * live bindings open the database again. The database itself is not touched: a graph a client names next is built again on
+   * whatever instance the server then opens. Only a stale graph is evicted: the callback can arrive after the database was
+   * opened again, and the graph built on the new instance then stays.
+   */
+  void onDatabaseUnregistered(final String databaseName) {
+    final Graph graph = graphs.get(databaseName);
+    if (graph != null && isStale(graph))
+      evictGraph(databaseName, graph);
+  }
+
+  /** Removes {@code graph}, registered under {@code databaseName}, and the traversal sources over it, from here and from the executor's bindings. */
+  private void evictGraph(final String databaseName, final Graph graph) {
+    graphs.remove(databaseName, graph);
+    final Set<String> evicted = new HashSet<>();
+    traversalSources.entrySet().removeIf(e -> {
+      if (e.getValue().getGraph() != graph)
+        return false;
+      evicted.add(e.getKey());
+      return true;
+    });
+    syncScriptGlobal(databaseName);
+    evicted.forEach(this::syncScriptGlobal);
+  }
+
+  /**
+   * A cached {@link ArcadeGraph} is stale when the database it wraps is no longer open. This happens
+   * when {@code ArcadeDBServer.getDatabase()} closes and reopens the underlying {@code LocalDatabase}
+   * (e.g. triggered by concurrent DDL) and swaps in a fresh {@code ServerDatabase}: the {@code ArcadeGraph}
+   * still references the old, now-closed instance. See issue #5307.
+   */
+  private static boolean isStale(final Graph graph) {
+    return graph instanceof ArcadeGraph && !((ArcadeGraph) graph).getDatabase().isOpen();
+  }
+
+  private void closeTx(final Set<String> graphSourceNamesToCloseTxOn, final Transaction.Status status) {
+    graphSourceNamesToCloseTxOn.forEach(name -> {
+      final Graph graph = graphs.get(name);
+      if (graph != null && graph.features().graph().supportsTransactions() && graph.tx().isOpen()) {
+        if (status == Transaction.Status.COMMIT) {
+          graph.tx().commit();
+        } else {
+          graph.tx().rollback();
+        }
+      }
+    });
+  }
+
+  /**
+   * Waits for the query admission gate (issue #9518) before a script or a traversal is evaluated, like the requests of
+   * every other protocol. Called by Gremlin Server on the thread that then evaluates the request, inside the error handling
+   * that answers the client: a refused request is answered with the refusal, nothing of it having run. A slot left by a
+   * request whose end was not reported is given back first, so it cannot be mistaken for the slot of an enclosing query.
+   */
+  @Override
+  public void beforeQueryStart(final RequestMessage msg) {
+    releaseAdmission();
+    ADMISSION.set(QueryAdmissionGate.getInstance().admit());
+    // Once admitted, listed by "list queries" / SHOW TRANSACTIONS and stopped by a terminate (issue #9689): the traversal's
+    // scans and its adjacency steps check the entry. The script or bytecode is described only if somebody lists it
+    final ArcadeDBServer server = serverInstance;
+    if (server != null) {
+      // The connection, carried to this thread with the user (issue #9962): published by the channelizer's own handler, or, with
+      // any other channelizer, by the authorizer from the connection's authenticated user (issue #10105). A session never gets
+      // here: the authorizer refuses it, as its pool is not the one that binds the principal (GHSA-c287-v325-j5jx). None only
+      // for a request that carries no authenticated user of this server's, which authentication being required rules out
+      final RunningQuery.Client client = GremlinAuthContext.getClient();
+      final RunningQuery runningQuery = server.getRunningQueries()
+          .register(databaseOf(msg), USER.get(), "gremlin", null, null, client != null ? client : RunningQuery.Client.NONE);
+      runningQuery.setStatement("gremlin", () -> String.valueOf(msg.getArgs().get(Tokens.ARGS_GREMLIN)));
+      RUNNING.set(runningQuery);
+    }
+  }
+
+  /** The graph a request addresses: the target of its traversal-source alias, when it names one. */
+  private static String databaseOf(final RequestMessage msg) {
+    if (msg.getArgs().get(Tokens.ARGS_ALIASES) instanceof Map<?, ?> aliases && !aliases.isEmpty()) {
+      final Object target = aliases.values().iterator().next();
+      return target != null ? target.toString() : null;
+    }
+    return null;
+  }
+
+  /** Publishes, for the evaluation about to run on this thread, who sent the request; {@code null} clears it. */
+  static void setRequestUser(final String user) {
+    if (user != null)
+      USER.set(user);
+    else
+      USER.remove();
+  }
+
+  @Override
+  public void onQuerySuccess(final RequestMessage msg) {
+    releaseAdmission();
+  }
+
+  @Override
+  public void onQueryError(final RequestMessage msg, final Throwable error) {
+    releaseAdmission();
+  }
+
+  /**
+   * Gives back the admission slot the current thread holds for a Gremlin request, if any. Also called once the gremlinPool
+   * task that evaluated a request ends, so a slot cannot outlive its request whatever path the evaluation took.
+   */
+  static void releaseAdmission() {
+    try {
+      final QueryAdmissionGate.Ticket admission = ADMISSION.get();
+      if (admission != null) {
+        ADMISSION.remove();
+        admission.close();
+      }
+    } finally {
+      // LAST: THE ENTRY LEAVING THE LIST IS THE PROOF THE WORK IS OVER (issue #9689)
+      final RunningQuery runningQuery = RUNNING.get();
+      if (runningQuery != null) {
+        RUNNING.remove();
+        runningQuery.close();
+      }
+    }
+  }
+
+  /**
+   * Closes all dynamically created ArcadeGraph instances.
+   */
+  public void closeAll() {
+    for (final Map.Entry<String, Graph> entry : graphs.entrySet()) {
+      if (entry.getValue() instanceof ArcadeGraph) {
+        try {
+          ((ArcadeGraph) entry.getValue()).close();
+        } catch (final Exception e) {
+          LogManager.instance().log(this, Level.WARNING,
+              "Error closing ArcadeGraph for '%s': %s", entry.getKey(), e.getMessage());
+        }
+      }
+    }
+    graphs.clear();
+    traversalSources.clear();
+    final Bindings copy = scriptGlobals;
+    if (copy != null)
+      copy.clear();
+  }
+}

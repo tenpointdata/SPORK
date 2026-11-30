@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.IndexDefinitionConflictException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
@@ -44,6 +45,7 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.TypeFullTextIndexBuilder;
 import com.arcadedb.schema.TypeGeoIndexBuilder;
 import com.arcadedb.schema.TypeIndexBuilder;
+import com.arcadedb.schema.TypeLSMIVFVectorIndexBuilder;
 import com.arcadedb.schema.TypeLSMSparseVectorIndexBuilder;
 import com.arcadedb.schema.TypeLSMVectorIndexBuilder;
 import com.arcadedb.serializer.json.JSONException;
@@ -114,6 +116,8 @@ public class CreateIndexStatement extends DDLStatement {
     case "LSM_VECTOR" -> {
     }
     case "LSM_SPARSE_VECTOR" -> {
+    }
+    case "LSM_IVF_VECTOR" -> {
     }
     case "GEOSPATIAL" -> {
     }
@@ -273,6 +277,9 @@ public class CreateIndexStatement extends DDLStatement {
     } else if ("LSM_SPARSE_VECTOR".equalsIgnoreCase(typeAsString)) {
       indexType = Schema.INDEX_TYPE.LSM_SPARSE_VECTOR;
       unique = false;
+    } else if ("LSM_IVF_VECTOR".equalsIgnoreCase(typeAsString)) {
+      indexType = Schema.INDEX_TYPE.LSM_IVF_VECTOR;
+      unique = false;
     } else if ("GEOSPATIAL".equalsIgnoreCase(typeAsString)) {
       indexType = Schema.INDEX_TYPE.GEOSPATIAL;
       unique = false;
@@ -342,7 +349,7 @@ public class CreateIndexStatement extends DDLStatement {
         // index on a SUB type covers strictly fewer buckets than the request, so it does not satisfy it.
         if (!coversRequestedType(database, existing, typeName)
             || !existing.getPropertyNames().equals(requestedProperties))
-          throw new IllegalArgumentException(
+          throw new IndexDefinitionConflictException(
               "Cannot create the index '" + indexName + "' on type '" + typeName + "' properties "
                   + requestedProperties + " because an index with that name already exists on type '" + existing.getTypeName()
                   + "' properties " + existing.getPropertyNames() + ". Drop it first or choose a different index name");
@@ -378,7 +385,13 @@ public class CreateIndexStatement extends DDLStatement {
         rs.add(result);
         return rs;
       } else {
-        throw new AlreadyExistsException(AlreadyExistsException.Kind.INDEX, "Index '" + indexName + "' already exists");
+        // The name derived for an unnamed statement is the name of the index already on these properties: say what it is
+        // when it is of another kind, or a request for a FULL_TEXT index beside a UNIQUE one reads as a plain duplicate
+        final Index existing = database.getSchema().getIndexByName(indexName);
+        throw new AlreadyExistsException(AlreadyExistsException.Kind.INDEX, "Index '" + indexName + "' already exists"
+            + (userProvidedName || existing == null || !existing.getPropertyNames().equals(List.of(fields)) ?
+            "" :
+            IndexBuilder.onePerPropertySetHint(existing, indexType, unique, List.of(fields))));
       }
     }
 
@@ -507,6 +520,24 @@ public class CreateIndexStatement extends DDLStatement {
       }
       resultingIndex = sparseBuilder.create();
       creator = sparseBuilder;
+
+    } else if (indexType == Schema.INDEX_TYPE.LSM_IVF_VECTOR) {
+      if (metadata == null)
+        throw new CommandSQLParsingException("LSM_IVF_VECTOR index requires METADATA with at least \"dimensions\", e.g. METADATA {\"dimensions\": 512}");
+      final TypeLSMIVFVectorIndexBuilder ivfBuilder = builder.withIVFVectorType();
+      final Map<String, Object> metadataMap = metadata.toMap((Result) null, context);
+      final JSONObject jsonMetadata = new JSONObject(metadataMap);
+      try {
+        if (jsonMetadata.getInt("dimensions", 0) < 1)
+          throw new CommandSQLParsingException("LSM_IVF_VECTOR index requires a positive \"dimensions\" in METADATA");
+        stripDirectives(jsonMetadata);
+        ivfBuilder.withMetadata(jsonMetadata);
+        ivfBuilder.withUserMetadata(jsonMetadata);
+      } catch (final IndexException | IllegalArgumentException | JSONException e) {
+        throw new CommandSQLParsingException("Invalid METADATA for LSM_IVF_VECTOR index: " + e.getMessage(), e);
+      }
+      resultingIndex = ivfBuilder.create();
+      creator = ivfBuilder;
 
     } else if (indexType == Schema.INDEX_TYPE.GEOSPATIAL) {
       // Builder is already a TypeGeoIndexBuilder after withType(GEOSPATIAL)

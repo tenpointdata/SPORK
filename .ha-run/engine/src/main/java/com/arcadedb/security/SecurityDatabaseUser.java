@@ -1,0 +1,112 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.security;
+
+import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
+
+/**
+ * Security user for a database. It declares the authorized permissions against the database.
+ *
+ * @author Luca Garulli (l.garulli@arcadedata.com)
+ */
+@ExcludeFromJacocoGeneratedReport
+public interface SecurityDatabaseUser {
+  enum ACCESS {
+    CREATE_RECORD("createRecord", "create records"),//
+    READ_RECORD("readRecord", "read records"),//
+    UPDATE_RECORD("updateRecord", "update records"),//
+    DELETE_RECORD("deletedRecord", "delete records");
+
+    public final String name;
+    public final String fullName;
+
+    ACCESS(final String name, final String fullName) {
+      this.name = name;
+      this.fullName = fullName;
+    }
+  }
+
+  enum DATABASE_ACCESS {
+    UPDATE_SECURITY("updateSecurity", "update security"),//
+    UPDATE_SCHEMA("updateSchema", "update schema"),//
+    UPDATE_DATABASE_SETTINGS("updateDatabaseSettings", "update database settings");
+
+    public final String name;
+    public final String fullName;
+
+    DATABASE_ACCESS(final String name, final String fullName) {
+      this.name = name;
+      this.fullName = fullName;
+    }
+
+    public static DATABASE_ACCESS getByName(final String name) {
+      for (final DATABASE_ACCESS v : DATABASE_ACCESS.values())
+        if (v.name.equals(name))
+          return v;
+      return null;
+    }
+  }
+
+  boolean requestAccessOnDatabase(DATABASE_ACCESS access);
+
+  boolean requestAccessOnFile(int fileId, ACCESS access);
+
+  /**
+   * An identity of the permission state {@link #requestAccessOnFile} answers from, for a caller that keeps a verdict across
+   * calls: the database keeps the last GRANTED (file, access) of a thread's bound user and reuses it only while this returns
+   * the very same reference (compared by identity). An implementation must therefore return a different reference whenever
+   * any answer of {@link #requestAccessOnFile} could change - a revocation, a grant, a refreshed file map that now covers a
+   * file it allowed by default - and it is read on every record access, so it must cost no more than a field read.
+   * <p>
+   * Defaults to {@code null}: the state has no such identity, no verdict is kept and every check asks the user.
+   */
+  default Object getAccessVersion() {
+    return null;
+  }
+
+  /**
+   * Per-type access check keyed on the type name rather than a bucket file id. Only path available to gate a type
+   * that owns no bucket of its own - a TimeSeries type stores its data in its own engine, not in a
+   * {@code LocalBucket}, so it has no file id {@link #requestAccessOnFile} could check against.
+   * <p>
+   * Defaults to {@code true} (unrestricted) so an implementation that has no notion of type-name-keyed permissions
+   * behaves exactly as it did before this method existed.
+   */
+  default boolean requestAccessOnType(String typeName, ACCESS access) {
+    return true;
+  }
+
+  /**
+   * Whether this user administers the whole server rather than a single database. A capability whose reach is the
+   * host itself - evaluating arbitrary JVM code, reading or writing files at a caller-chosen path - crosses every
+   * database boundary, so no per-database grant (not even {@link DATABASE_ACCESS#UPDATE_SECURITY}) is enough to
+   * authorize it: it is reserved to the server administrator.
+   * <p>
+   * Defaults to {@code false}: an implementation with no notion of a server administrator grants none.
+   */
+  default boolean isServerAdministrator() {
+    return false;
+  }
+
+  String getName();
+
+  long getResultSetLimit();
+
+  long getReadTimeout();
+}
