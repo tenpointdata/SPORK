@@ -1,0 +1,1212 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.index.lsm;
+
+import com.arcadedb.database.Binary;
+import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionIndexContext;
+import com.arcadedb.engine.BasePage;
+import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.MutablePage;
+import com.arcadedb.engine.PageId;
+import com.arcadedb.engine.PaginatedComponent;
+import com.arcadedb.index.IndexCursorEntry;
+import com.arcadedb.index.IndexException;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Type;
+import com.arcadedb.serializer.BinaryComparator;
+
+import com.arcadedb.serializer.BinarySerializer;
+import com.arcadedb.serializer.BinaryTypes;
+import com.arcadedb.utility.FileUtils;
+import com.arcadedb.utility.RidHashSet;
+
+import java.io.File;
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Level;
+
+import static com.arcadedb.database.Binary.BYTE_SERIALIZED_SIZE;
+import static com.arcadedb.database.Binary.INT_SERIALIZED_SIZE;
+
+/**
+ * Abstract class for LSM-based indexes. The first page contains 2 bytes to store key and value types. The pages are populated from the head of the page
+ * with the pointers to the pair key/value that starts from the tail. A page is full when there is no space between the head
+ * (key pointers) and the tail (key/value pairs).
+ * <br>
+ * When a page is full, another page is created, waiting for a compaction.
+ * <br>
+ * HEADER ROOT PAGE (1st) = [offsetFreeKeyValueContent(int:4),numberOfEntries(int:4),mutable(boolean:1),compactedPageNumberOfSeries(int:4),subIndexFileId(int:4),numberOfKeys(byte:1),keyType(byte:1)*]
+ * <br>
+ * HEADER Nst PAGE        = [offsetFreeKeyValueContent(int:4),numberOfEntries(int:4),mutable(boolean:1),compactedPageNumberOfSeries(int:4)]
+ * <p>
+ * <p>
+ * The page content size and available space API are not valid in the index pages, because the whole page is used from start to end.
+ */
+public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
+  public enum NULL_STRATEGY {ERROR, SKIP, INDEX}
+
+  public static final int DEF_PAGE_SIZE = 262_144;
+  public final        RID REMOVED_ENTRY_RID;
+
+  protected static final LSMTreeIndexCompacted.LookupResult LOWER     = new LSMTreeIndexCompacted.LookupResult(false, true, 0,
+      null);
+  protected static final LSMTreeIndexCompacted.LookupResult HIGHER    = new LSMTreeIndexCompacted.LookupResult(false, true, 0,
+      null);
+  protected static final byte                               valueType = BinaryTypes.TYPE_COMPRESSED_RID;
+
+  protected       LSMTreeIndex     mainIndex;
+  protected final BinaryComparator comparator;
+  protected final BinarySerializer serializer;
+  protected final boolean          unique;
+  protected       Type[]           keyTypes;
+  /**
+   * Binary type DECLARED by the schema for each key column. This is what {@link #getBinaryKeyTypes()} reports outward,
+   * what every typed comparison and key coercion uses, and what a caller's key is narrowed to. Use
+   * {@link #storageKeyTypes} for anything that touches the bytes on a page.
+   */
+  protected       byte[]           binaryKeyTypes;
+  /**
+   * Binary type actually WRITTEN on the page for each key column. It differs from {@link #binaryKeyTypes} only for
+   * LINK columns - see {@link BinaryTypes#getIndexStorageType(byte)} - and is persisted in the page-0 header, so each
+   * file keeps whatever encoding it was created with (#5703).
+   * <p>
+   * The remapping is safe for an ORDERED index because the LSM tree never compares raw key bytes: {@code compareKey}
+   * and {@code compareKeys} deserialize both operands and compare typed values, so key order is
+   * {@link RID#compareTo}'s and is unaffected by how many bytes the RID took on the page. (The one byte-level
+   * comparison, {@code comparator.compareBytes}, is the {@code TYPE_STRING} fast path, which no LINK column reaches.)
+   * <p>
+   * NOTE for anyone reading the HASH implementation alongside this one: the same two concepts are named the other
+   * way round there. {@code HashIndexBucket.binaryKeyTypes} is the ON-PAGE encoding and its {@code declaredKeyTypes}
+   * is the schema type. Here {@code binaryKeyTypes} keeps its original meaning - the schema type, which is what
+   * {@link #getBinaryKeyTypes()} has always reported - and the on-page encoding is this new field. Both classes
+   * report the schema type outward; only the field names disagree.
+   */
+  protected       byte[]           storageKeyTypes;
+  protected       boolean[]        caseInsensitiveKeys;
+  protected       NULL_STRATEGY    nullStrategy       = NULL_STRATEGY.SKIP;
+  protected final AtomicLong       statsAdjacentSteps = new AtomicLong();
+
+  /**
+   * When true, each posting value is serialized as {@code compressedRID + tf(varint) + docLength(varint)} instead of just the
+   * RID, and is deserialized into a {@link FullTextPostingRID}. Used exclusively by full-text indexes configured with BM25 similarity.
+   * Defaults to false so every other LSM index keeps the byte-identical RID-only format.
+   * <p>
+   * NOTE: this flag is NOT stored in the page header; it is set from the persisted schema (similarity = BM25) during the
+   * single-threaded schema load, before the index serves any query or compaction is scheduled - so the write happens-before any
+   * concurrent reader. The schema and index files must therefore stay consistent: reading a BM25 index's pages with the flag off
+   * (or vice-versa) would misinterpret the value bytes. In normal operation schema and index files travel together.
+   * <p>
+   * volatile: set once (single writer) but read on every read/write path, possibly from other threads; the visibility guarantee
+   * avoids a reader seeing a stale {@code false} and misparsing the value bytes. Private: accessed by subclasses only through
+   * {@link #isStoreTermFrequency()} / {@link #setStoreTermFrequency(boolean)}.
+   */
+  private volatile boolean         storeTermFrequency = false;
+
+  protected static class LookupResult {
+    public final boolean found;
+    public final boolean outside;
+    public final int     keyIndex;
+    public final int[]   valueBeginPositions;
+
+    public LookupResult(final boolean found, final boolean outside, final int keyIndex, final int[] valueBeginPositions) {
+      this.found = found;
+      this.outside = outside;
+      this.keyIndex = keyIndex;
+      this.valueBeginPositions = valueBeginPositions;
+    }
+  }
+
+  /**
+   * Called at creation time.
+   */
+  protected LSMTreeIndexAbstract(final LSMTreeIndex mainIndex, final DatabaseInternal database, final String name,
+      final boolean unique, final String filePath, final String ext, final ComponentFile.MODE mode, final Type[] keyTypes,
+      final int pageSize, final int version, final NULL_STRATEGY nullStrategy) throws IOException {
+    super(database, name, filePath, ext, mode, pageSize, version);
+
+    if (nullStrategy == null)
+      throw new IllegalArgumentException("Index null strategy is null");
+
+    if (keyTypes == null || keyTypes.length == 0)
+      throw new IllegalArgumentException("Key types empty");
+
+    this.mainIndex = mainIndex;
+    this.serializer = database.getSerializer();
+    this.comparator = serializer.getComparator();
+    this.unique = unique;
+    this.keyTypes = keyTypes;
+
+    this.binaryKeyTypes = new byte[keyTypes.length];
+    this.storageKeyTypes = new byte[keyTypes.length];
+    for (int i = 0; i < keyTypes.length; i++) {
+      this.binaryKeyTypes[i] = keyTypes[i].getBinaryType();
+      this.storageKeyTypes[i] = BinaryTypes.getIndexStorageType(this.binaryKeyTypes[i]);
+    }
+
+    this.nullStrategy = nullStrategy;
+    REMOVED_ENTRY_RID = new RID(-1, -1L);
+  }
+
+  /**
+   * Called at cloning time. The STORAGE types are what travels between the components of one index: a new file that
+   * belongs to an index already on disk (a compacted sub-index, or the mutable a split creates) must keep encoding
+   * keys the way the existing files do, so it inherits them instead of re-deriving them from the schema. The null strategy
+   * travels the same way (#9717): it is not in any file header, the schema reads it back from the mutable component, so a
+   * new component left on the field default would silently turn an ERROR or INDEX index into a SKIP one, in memory and in
+   * schema.json, at the first compaction.
+   */
+  protected LSMTreeIndexAbstract(final LSMTreeIndex mainIndex, final DatabaseInternal database, final String name,
+      final boolean unique, final String filePath, final String ext, final Type[] keyTypes, final byte[] storageKeyTypes,
+      final int pageSize, final int version, final NULL_STRATEGY nullStrategy) throws IOException {
+    super(database, name, filePath, TEMP_EXT + ext, ComponentFile.MODE.READ_WRITE, pageSize, version);
+    if (nullStrategy == null)
+      throw new IllegalArgumentException("Index null strategy is null");
+
+    // The same refusal the creation constructor makes: a clone is what a compaction writes to disk and ships to the
+    // replicas, so empty key types copied here would turn one broken instance into a broken file (issue #10046)
+    if (storageKeyTypes == null || storageKeyTypes.length == 0)
+      throw new IllegalArgumentException("Key types empty");
+
+    this.mainIndex = mainIndex;
+    this.serializer = database.getSerializer();
+    this.comparator = serializer.getComparator();
+    this.unique = unique;
+    this.keyTypes = keyTypes;
+    this.storageKeyTypes = storageKeyTypes;
+    this.binaryKeyTypes = declaredKeyTypes(storageKeyTypes);
+    this.nullStrategy = nullStrategy;
+    REMOVED_ENTRY_RID = new RID(-1, -1L);
+  }
+
+  /**
+   * Called at load time (1st page only).
+   */
+  protected LSMTreeIndexAbstract(final LSMTreeIndex mainIndex, final DatabaseInternal database, final String name,
+      final boolean unique, final String filePath, final int id, final ComponentFile.MODE mode, final int pageSize,
+      final int version) throws IOException {
+    super(database, name, filePath, id, mode, pageSize, version);
+    this.mainIndex = mainIndex;
+    this.serializer = database.getSerializer();
+    this.comparator = serializer.getComparator();
+    this.unique = unique;
+    REMOVED_ENTRY_RID = new RID(-1, -1L);
+  }
+
+  /**
+   * @param purpose 0 = exists, 1 = retrieve, 2 = ascending iterator, 3 = descending iterator
+   */
+  protected abstract LookupResult compareKey(final Binary currentPageBuffer, final int startIndexArray,
+      final Object[] convertedKeys, int mid, final int count, final int purpose);
+
+  public PaginatedComponent getPaginatedComponent() {
+    return this;
+  }
+
+  public boolean isUnique() {
+    return unique;
+  }
+
+  public int getFileId() {
+    return file.getFileId();
+  }
+
+  public NULL_STRATEGY getNullStrategy() {
+    return nullStrategy;
+  }
+
+  @Override
+  public String toString() {
+    return componentName + "(" + getFileId() + ")";
+  }
+
+  public Type[] getKeyTypes() {
+    return keyTypes;
+  }
+
+  public byte[] getBinaryKeyTypes() {
+    return binaryKeyTypes;
+  }
+
+  /**
+   * The binary type each key column is encoded with ON THE PAGE. Only the components of this index need it; every
+   * outward consumer wants {@link #getBinaryKeyTypes()}, which reports what the schema declared.
+   */
+  byte[] getStorageKeyTypes() {
+    return storageKeyTypes;
+  }
+
+  /**
+   * Recovers the DECLARED types from the storage types a page header persisted. A header written before #5703
+   * declares {@code TYPE_RID} and maps to itself, which is what keeps an existing index reading its fixed-width keys.
+   */
+  static byte[] declaredKeyTypes(final byte[] storageKeyTypes) {
+    final byte[] declared = new byte[storageKeyTypes.length];
+    for (int i = 0; i < storageKeyTypes.length; i++)
+      declared[i] = BinaryTypes.getIndexDeclaredType(storageKeyTypes[i]);
+    return declared;
+  }
+
+  public boolean isDeletedEntry(final RID rid) {
+    return rid.getBucketId() < 0;
+  }
+
+  /**
+   * The LSMTreeIndex this component belongs to. For a compacted sub-index loaded from disk it is null until
+   * the owning mutable index claims it while reading its header (SUB-INDEX FILE ID): a compacted component
+   * still unclaimed AFTER the schema load is an orphan left behind by an interrupted compaction.
+   */
+  public LSMTreeIndex getMainIndex() {
+    return mainIndex;
+  }
+
+  public void drop() throws IOException {
+    if (database.isOpen()) {
+      database.getPageManager().deleteFile(database, file.getFileId());
+      database.getFileManager().dropFile(file.getFileId());
+      database.getSchema().getEmbedded().removeFile(file.getFileId());
+    } else {
+      if (!new File(file.getFilePath()).delete())
+        LogManager.instance().log(this, Level.WARNING, "Error on deleting index file '%s'", null, file.getFilePath());
+    }
+  }
+
+  public Map<String, Long> getStats() {
+    final Map<String, Long> stats = new HashMap<>();
+    stats.put("pages", (long) getTotalPages());
+    return stats;
+  }
+
+  @Override
+  public Object getMainComponent() {
+    return mainIndex;
+  }
+
+  /**
+   * The part of an index file name a compaction keeps when it names the replacement file {@code <base>_<nanoTime>}: the
+   * name without its trailing {@code _<digits>} stamp. A file with no stamp - a MANUAL index is created under exactly the
+   * name its creator chose, which may hold no underscore at all or a non-numeric tail like {@code Manual_Idx} - keeps
+   * its whole name instead of losing a tail that was never a stamp (issue #9434).
+   */
+  public static String compactionBaseName(final String fileName) {
+    final int last_ = fileName.lastIndexOf('_');
+    if (last_ < 1 || last_ == fileName.length() - 1)
+      return fileName;
+    // The stamp is a System.nanoTime(), which may be negative: its origin is arbitrary
+    final int firstDigit = fileName.charAt(last_ + 1) == '-' ? last_ + 2 : last_ + 1;
+    if (firstDigit == fileName.length())
+      return fileName;
+    for (int i = firstDigit; i < fileName.length(); i++)
+      if (!Character.isDigit(fileName.charAt(i)))
+        return fileName;
+    return fileName.substring(0, last_);
+  }
+
+  /**
+   * Checks if all the key values are NULL.
+   */
+  public static boolean isKeyNull(final Object[] keys) {
+    if (keys == null)
+      return true;
+
+    for (int i = 0; i < keys.length; ++i)
+      if (keys[i] != null)
+        return false;
+
+    return true;
+  }
+
+  /**
+   * Lookups for an entry in the index by using dichotomy search.
+   *
+   * @param purpose 0 = exists, 1 = retrieve, 2 = ascending iterator, 3 = descending iterator
+   *
+   * @return LookupResult object, never null
+   */
+  protected LookupResult lookupInPage(final int pageNum, final int count, final Binary currentPageBuffer,
+      final Object[] convertedKeys, final int purpose) {
+    if (binaryKeyTypes.length == 0)
+      throw new IllegalArgumentException("No key types found");
+
+    if (convertedKeys.length > binaryKeyTypes.length)
+      throw new IllegalArgumentException(
+          "key is composed of " + convertedKeys.length + " items, while the index defined " + binaryKeyTypes.length + " items");
+
+    if ((purpose == 0 || purpose == 1) && convertedKeys.length != binaryKeyTypes.length)
+      throw new IllegalArgumentException(
+          "key is composed of " + convertedKeys.length + " items, while the index defined " + binaryKeyTypes.length + " items");
+
+    if (count == 0)
+      // EMPTY, NOT FOUND
+      return new LookupResult(false, true, 0, null);
+
+    int low = 0;
+    int high = count - 1;
+
+    final int startIndexArray = getHeaderSize(pageNum);
+
+    LookupResult result;
+
+    // CHECK THE BOUNDARIES FIRST (LOWER THAN THE FIRST)
+    result = compareKey(currentPageBuffer, startIndexArray, convertedKeys, low, count, purpose);
+    if (result == LOWER) {
+      if (purpose == 2)
+        // BROWSE ASCENDING
+        return new LookupResult(false, false, low, new int[] { currentPageBuffer.position() });
+
+      return new LookupResult(false, true, low, null);
+    } else if (result != HIGHER)
+      return seekRunBoundary(currentPageBuffer, startIndexArray, convertedKeys, count, purpose, result, low, high);
+
+    // CHECK THE BOUNDARIES FIRST (HIGHER THAN THE LAST)
+    result = compareKey(currentPageBuffer, startIndexArray, convertedKeys, high, count, purpose);
+    if (result == HIGHER) {
+      if (purpose == 3)
+        // BROWSE DESCENDING
+        return new LookupResult(false, false, high, new int[] { currentPageBuffer.position() });
+
+      return new LookupResult(false, true, count, null);
+    } else if (result != LOWER)
+      return seekRunBoundary(currentPageBuffer, startIndexArray, convertedKeys, count, purpose, result, low, high);
+
+    int mid;
+    while (low <= high) {
+      mid = (low + high) >>> 1;
+
+      result = compareKey(currentPageBuffer, startIndexArray, convertedKeys, mid, count, purpose);
+
+      if (result == HIGHER)
+        low = mid + 1;
+      else if (result == LOWER)
+        high = mid - 1;
+      else
+        // INVARIANT HELD BY THE LOOP: every entry below `low` compares HIGHER and every entry above `high` compares
+        // LOWER, so the whole run of entries equal to the search key lies inside [low, high].
+        return seekRunBoundary(currentPageBuffer, startIndexArray, convertedKeys, count, purpose, result, low, high);
+    }
+
+    if (purpose == 3) {
+      return new LookupResult(false, false, high, null);
+    }
+
+    return new LookupResult(false, false, low, null);
+  }
+
+  /**
+   * Moves an ITERATOR landing point (purpose 2 or 3) from wherever the binary search converged to the boundary of the
+   * RUN of entries that compare EQUAL to the search key, in the direction the scan is about to travel: the FIRST entry
+   * of the run when ascending, the LAST when descending. Any other purpose is returned untouched.
+   * <p>
+   * #7611: a run is not a partial-key curiosity. A page holds one entry per TRANSACTION that wrote the key - each
+   * commit appends its own {@code (key, rids)} entry instead of merging into the previous one - so runs under a FULL
+   * key are the normal state of every non-unique index built by batched loading. {@link LSMTreeIndexUnderlyingPageCursor}
+   * merges a key group FORWARD from where the cursor is parked, so an ascending scan that starts in the middle of a run
+   * never sees the entries before it: an inclusive lower bound lost {@code floor((k-1)/2)} of the rows equal to the
+   * bound for a run of {@code k}, while the unindexed scan over the same rows stayed correct. Resolving the boundary
+   * only for partial keys - which is what the {@code compareKey()} overrides used to do - covered the composite-prefix
+   * case (#6592, #6694) and left the far more common full-key one open.
+   * <p>
+   * Entries in a page are sorted, so "compares equal to the search key" is a contiguous block and its edge can be
+   * searched for, rather than walked to one entry at a time as {@link #findFirstEntryOfSameKey} has to do for purpose 1
+   * (which needs every position in the run, not just its edge). The search GALLOPS outward from the landing point in
+   * doubling strides before bisecting, so it costs ONE comparison when there is no run at all - by far the most common
+   * case, and the one a plain bisection over the caller's bracket would charge {@code O(log page-entries)} for - and
+   * {@code O(log k)} for a run of {@code k}, never more.
+   * <p>
+   * Deliberately NOT gated on {@code unique}: a unique index can still own a run, because {@code remove()} appends a
+   * tombstone entry rather than mutating in place, so a key deleted and re-inserted across two transactions has two
+   * entries on the page like any other. Skipping the resolution there would lose the older one exactly as it was lost
+   * for non-unique keys.
+   */
+  private LookupResult seekRunBoundary(final Binary currentPageBuffer, final int startIndexArray, final Object[] convertedKeys,
+      final int count, final int purpose, final LookupResult match, final int low, final int high) {
+    if (purpose != 2 && purpose != 3)
+      return match;
+
+    final int matched = match.keyIndex;
+
+    // The run cannot extend past the matched entry on the side the scan is LEAVING, so only the other side is searched,
+    // and only as far as the bracket the caller narrowed.
+    final int step = purpose == 2 ? -1 : 1;
+    final int limit = purpose == 2 ? low : high;
+
+    if (matched == limit)
+      // already at the edge of the bracket: there is nowhere for the run to extend to
+      return match;
+
+    // GALLOP outward in doubling strides. `good` is an index known to compare equal, `bad` one known not to - or, when
+    // the gallop reaches the bracket's edge without finding a mismatch, the virtual index one past it, which the
+    // bisection below never probes because it only ever probes strictly between the two.
+    int good = matched;
+    int bad = limit + step;
+    int distance = 1;
+    while (true) {
+      final int probe = matched + (step * distance);
+      if (step < 0 ? probe < limit : probe > limit)
+        break;
+
+      if (compareKey(currentPageBuffer, startIndexArray, convertedKeys, probe, count) != 0) {
+        bad = probe;
+        break;
+      }
+
+      good = probe;
+      distance <<= 1;
+    }
+
+    // BISECT what the last stride jumped over. Each round probes strictly between `good` and `bad`, so the gap shrinks
+    // every time and the loop ends with them adjacent - `good` being the furthest entry of the run in this direction.
+    while (Math.abs(bad - good) > 1) {
+      final int probe = good + ((bad - good) / 2);
+
+      if (compareKey(currentPageBuffer, startIndexArray, convertedKeys, probe, count) == 0)
+        good = probe;
+      else
+        bad = probe;
+    }
+
+    final int boundary = good;
+    if (boundary == matched)
+      return match;
+
+    statsAdjacentSteps.addAndGet(Math.abs(boundary - matched));
+
+    // Re-read the entry the scan will actually start from, so the reported position describes IT and not whichever
+    // entry the search above compared last.
+    compareKey(currentPageBuffer, startIndexArray, convertedKeys, boundary, count);
+
+    return new LookupResult(true, false, boundary, new int[] { currentPageBuffer.position() });
+  }
+
+  protected void writeEntrySingleValue(final Binary buffer, final Object[] keys, final Object rid, final int pageUsableSpace) {
+    buffer.clear();
+    writeKeys(buffer, keys);
+    writeEntryValue(buffer, rid);
+
+    if (buffer.size() > pageUsableSpace)
+      throw new IndexException(
+          "Key/value size (" + FileUtils.getSizeAsString(buffer.size()) + ") is too big to fit in a single page ("
+              + FileUtils.getSizeAsString(pageUsableSpace) + "). Define the index with larger pages");
+  }
+
+  /**
+   * Serializes the key plus as many of {@code rids} as fit into the scratch {@code buffer} and returns how many values were
+   * written (0 if not even a single value fits). The caller decides what to do with a partial/zero result (e.g. flush the current
+   * page and retry on a fresh one).
+   * <p>
+   * INVARIANT (relied upon by {@link LSMTreeIndexCompacted#appendDuringCompaction}): this method writes ONLY to {@code buffer}
+   * (the scratch {@code keyValueContent}); it never touches any database page. So when it returns a partial or zero count, no
+   * bytes have been committed to a page and the caller can safely move this key to a new page without orphaning data on the old
+   * one. Keep this true if refactoring - the compaction continuation-page fix depends on it.
+   */
+  protected int writeEntryMultipleValues(final Binary buffer, final Object[] keys, Object[] rids, final int availableSpaceInPage,
+      final int pageUsableSpace, final PageId pageId) {
+    Object[] values = rids;
+    // Termination invariant: each iteration either breaks (all values written),
+    // returns (single value still doesn't fit), or strictly shrinks `values` via
+    // Arrays.copyOf(values, written) where written < values.length. Therefore the
+    // loop runs at most O(rids.length) times.
+    do {
+      buffer.clear();
+      writeKeys(buffer, keys);
+
+      if (buffer.size() > pageUsableSpace)
+        throw new IndexException("Key size (" + FileUtils.getSizeAsString(buffer.size()) + ") is too big to fit in a single page ("
+            + FileUtils.getSizeAsString(pageUsableSpace) + "). Define the index with larger pages");
+
+      final int written = writeEntryValues(buffer, values, availableSpaceInPage);
+      if (written == values.length)
+        // ALL ENTRIES WRITTEN
+        break;
+
+      if (values.length <= 1)
+        return 0;
+
+      LogManager.instance()
+          .log(this, Level.FINE, "Cannot fit %d values in index page %s, saving only %d values",
+              values.length, pageId, written);
+
+      // NOT ENOUGH SPACE: Split the array with the max number of values that fit in the page
+      final int prevLen = values.length;
+      values = Arrays.copyOf(values, written);
+      assert values.length < prevLen : "writeEntryMultipleValues must shrink values each iteration to terminate";
+
+    } while (true);
+
+    return values.length;
+  }
+
+  /**
+   * Reads the keys and returns the serialized size.
+   */
+  protected int getSerializedKeySize(final Binary buffer, final int keyLength) {
+    final int startsAt = buffer.position();
+    for (int keyIndex = 0; keyIndex < keyLength; ++keyIndex) {
+      final boolean notNull = version < 1 || buffer.getByte() == 1;
+      if (notNull)
+        // Keys are serialized in clear (see writeKeys): read them back without decryption.
+        serializer.deserializeValue(database, buffer, storageKeyTypes[keyIndex], null, false);
+    }
+
+    return buffer.position() - startsAt;
+  }
+
+  /**
+   * Only floating point and decimal keys can compare equal and still take a different number of bytes (0f and -0f, 1.5 and 1.50);
+   * every other type serializes equal values to equal bytes, so a run of them needs no per-entry measuring.
+   */
+  private boolean keySizeMayVaryAmongEqualKeys() {
+    for (final byte type : binaryKeyTypes)
+      if (type == BinaryTypes.TYPE_FLOAT || type == BinaryTypes.TYPE_DOUBLE || type == BinaryTypes.TYPE_DECIMAL)
+        return true;
+    return false;
+  }
+
+  /**
+   * The position of the value area of every entry in {@code [firstKeyPos, lastKeyPos]}, a run of entries that compare equal to
+   * the search key. Entries of one run compare EQUAL, which is not the same as being serialized with the same number of bytes: a
+   * numeric key is stored as a variable-length number, so 0f and -0f (one key to the comparator) take 1 and 5 bytes (issue #9033).
+   * The key size of {@code mid}, which the caller already measured, is reused for that entry and every other one is measured on
+   * its own, so applying one entry's key size to the whole run no longer lands a value position in the middle of an entry.
+   */
+  protected int[] valuePositionsOfRun(final Binary currentPageBuffer, final int startIndexArray, final int keyLength,
+      final int firstKeyPos, final int lastKeyPos, final int mid, final int midKeySerializedSize) {
+    final int[] positions = new int[lastKeyPos - firstKeyPos + 1];
+    final boolean sizeMayVary = keySizeMayVaryAmongEqualKeys();
+    for (int i = firstKeyPos; i <= lastKeyPos; ++i) {
+      final int entryPos = currentPageBuffer.getInt(startIndexArray + (i * INT_SERIALIZED_SIZE));
+      if (i == mid || !sizeMayVary)
+        positions[i - firstKeyPos] = entryPos + midKeySerializedSize;
+      else {
+        currentPageBuffer.position(entryPos);
+        positions[i - firstKeyPos] = entryPos + getSerializedKeySize(currentPageBuffer, keyLength);
+      }
+    }
+    return positions;
+  }
+
+  protected Object[] convertKeys(final Object[] keys, final byte[] keyTypes) {
+    // Declared-type narrowing AND case-insensitive folding both happen here; this layers only the disk-storage
+    // byte[]-for-String probe encoding on top, so a case-insensitive String is never folded twice.
+    final Object[] convertedKeys = convertKeysToDeclaredTypes(keys, keyTypes);
+    if (convertedKeys == null)
+      return null;
+
+    // IN PLACE, into the array convertKeysToDeclaredTypes just allocated: no caller of THIS method keeps the narrowed
+    // form, so there is nothing to preserve and nothing to gain from a second array on an index get/put/remove.
+    return encodeStrings(convertedKeys, convertedKeys);
+  }
+
+  /**
+   * Layers only the disk-storage {@code byte[]}-for-{@code String} probe encoding on top of keys ALREADY narrowed by
+   * {@link #convertKeysToDeclaredTypes}, into a NEW array so the narrowed one survives untouched.
+   * <p>
+   * For the one caller that needs BOTH forms of the same bound - {@code LSMTreeIndexCursor}, which seeds
+   * {@code lookupInPage} with the encoded form and compares deserialized keys against the narrowed one. It used to
+   * build them independently, which ran the declared-type narrowing and the collation folding twice over every
+   * component of every bound on every seek (issue #7840). Everything else goes through {@link #convertKeys}, which
+   * needs no copy.
+   *
+   * @param declaredTypeKeys keys already narrowed to the index's declared types, or {@code null}
+   *
+   * @return a new array with each {@code String} component encoded, or {@code null} when the input is
+   * {@code null} itself
+   */
+  protected static Object[] encodeKeysForPageProbe(final Object[] declaredTypeKeys) {
+    if (declaredTypeKeys == null)
+      return null;
+
+    return encodeStrings(declaredTypeKeys, new Object[declaredTypeKeys.length]);
+  }
+
+  /**
+   * Writes each component of {@code source} into {@code target}, encoding the {@code String} ones the way the pages
+   * store them. {@code target} may BE {@code source}, which is how {@link #convertKeys} avoids a second array.
+   */
+  private static Object[] encodeStrings(final Object[] source, final Object[] target) {
+    for (int i = 0; i < source.length; ++i)
+      // OPTIMIZATION: ALWAYS CONVERT STRINGS TO BYTE[]
+      target[i] = source[i] instanceof String string ? string.getBytes(DatabaseFactory.getDefaultCharset()) : source[i];
+
+    return target;
+  }
+
+  /**
+   * Narrows each bound component to the property's declared Java type (e.g. the numeric {@code String} literal
+   * {@code "15"} to {@code Integer} for an {@code INTEGER} column) and applies the same case-insensitive
+   * collation folding as {@link #convertKeys}, WITHOUT that method's additional disk-storage-oriented
+   * {@code String}-to-{@code byte[]} probe encoding.
+   * <p>
+   * That {@code byte[]} encoding exists only to seed {@code lookupInPage}'s (and the compacted series'
+   * equivalent) own raw-bytes binary search within a page - every OTHER place a bound is compared against an
+   * already-deserialized key needs this narrower conversion instead (#5932): a full page-entry deserialization
+   * ({@code PageIterator.getKeys()}) hands back the plain declared-type value, e.g. a {@code String}, never a
+   * {@code byte[]}, and so does {@code TransactionIndexContext}'s in-flight overlay (written by the record-save
+   * path, not through this index's own {@code convertKeys}) - both already case-folded for a case-insensitive
+   * property, since {@code LSMTreeIndex.put()} writes them through {@code convertKeys()}. Comparing either
+   * against a {@code byte[]} bound either throws - inside {@code TransactionIndexContext.ComparableKey.compareTo},
+   * which dispatches purely on the runtime class of both operands and has no {@code byte[]}-vs-{@code String}
+   * case - or silently miscompares, since {@link com.arcadedb.serializer.BinaryComparator}'s {@code TYPE_STRING}
+   * branch falls back to comparing against a {@code byte[]}'s generic {@code Object.toString()} instead of its
+   * content; comparing against an un-folded bound would independently miscompare a mixed-case literal by plain
+   * byte order (e.g. {@code 'F'} 0x46 vs {@code 'f'} 0x66).
+   */
+  protected Object[] convertKeysToDeclaredTypes(final Object[] keys, final byte[] keyTypes) {
+    if (keys == null)
+      return null;
+
+    final Object[] convertedKeys = new Object[keys.length];
+    for (int i = 0; i < keys.length; ++i) {
+      if (keys[i] == null)
+        continue;
+
+      // convertIndexKeyOrNull(), not convert(): the keys reaching here are whatever the records hold, and on a
+      // schemaless property (a Cypher label, say) that can include a date the type this index settled on cannot
+      // read. Such a row indexes under a null key and the build carries on; refusing it would make one heterogeneous
+      // record fail CREATE INDEX outright (issue #8090, which made convert() itself strict). NOT convertOrNull():
+      // that would extend the same mercy to every other mismatch, silently indexing a non-numeric string under a
+      // null LONG key where it has always failed the build.
+      if (keyTypes[i] == BinaryTypes.TYPE_STRING && (keys[i] instanceof Double || keys[i] instanceof Float || keys[i] instanceof BigDecimal)
+          && isUndeclaredProperty(i))
+        // one number is one key whatever type it was written with, on a property whose values keep their own types (issue #8993)
+        convertedKeys[i] = Type.canonicalNumberKey(keys[i]);
+      else
+        convertedKeys[i] = Type.convertIndexKeyOrNull(database, keys[i], BinaryTypes.getClassFromType(keyTypes[i]));
+
+      if (convertedKeys[i] instanceof String string && caseInsensitiveKeys != null && i < caseInsensitiveKeys.length
+          && caseInsensitiveKeys[i])
+        convertedKeys[i] = string.toLowerCase(Locale.ROOT);
+    }
+    return convertedKeys;
+  }
+
+  /** True when the schema declares no property for the i-th key: the Cypher fallback of an index created before any value existed. */
+  private boolean isUndeclaredProperty(final int keyIndex) {
+    final LSMTreeIndex main = mainIndex;
+    if (main == null || main.getTypeName() == null || main.getPropertyNames() == null || keyIndex >= main.getPropertyNames().size())
+      return false;
+    final DocumentType type = database.getSchema().getTypeOrNull(main.getTypeName());
+    return type != null && type.getPolymorphicPropertyIfExists(main.getPropertyNames().get(keyIndex)) == null;
+  }
+
+  protected Object[] getPageKeyRange(final BasePage currentPage) {
+    final Binary currentPageBuffer = new Binary(currentPage.slice());
+    final Object[] min = getKeyInPagePosition(currentPage.getPageId().getPageNumber(), currentPageBuffer, 0);
+
+    final int count = getCount(currentPage);
+
+    if (count > 1)
+      return new Object[] { min, getKeyInPagePosition(currentPage.getPageId().getPageNumber(), currentPageBuffer, count - 1) };
+    else
+      return new Object[] { min, min };
+  }
+
+  protected Object[] getKeyInPagePosition(final int pageNum, final Binary currentPageBuffer, final int position) {
+    final int startIndexArray = getHeaderSize(pageNum);
+    final int contentPos = currentPageBuffer.getInt(startIndexArray + (position * INT_SERIALIZED_SIZE));
+    currentPageBuffer.position(contentPos);
+
+    final Object[] key = new Object[binaryKeyTypes.length];
+
+    for (int keyIndex = 0; keyIndex < binaryKeyTypes.length; ++keyIndex) {
+      final boolean notNull = version < 1 || currentPageBuffer.getByte() == 1;
+      if (notNull)
+        // Keys are serialized in clear (see writeKeys): read them back without decryption.
+        key[keyIndex] = serializer.deserializeValue(database, currentPageBuffer, storageKeyTypes[keyIndex], null, false);
+      else
+        key[keyIndex] = null;
+    }
+
+    return key;
+  }
+
+  protected int compareKey(final Binary currentPageBuffer, final int startIndexArray, final Object[] keys, final int mid,
+      final int count) {
+    final int contentPos = currentPageBuffer.getInt(startIndexArray + (mid * INT_SERIALIZED_SIZE));
+    if (contentPos < startIndexArray + (count * INT_SERIALIZED_SIZE))
+      throw new IndexException("Internal error: invalid content position " + contentPos + " is < of " + (startIndexArray + (count
+          * INT_SERIALIZED_SIZE)));
+
+    currentPageBuffer.position(contentPos);
+
+    int result = 0;
+    for (int keyIndex = 0; keyIndex < keys.length; ++keyIndex) {
+      // GET THE KEY
+      final Object key = keys[keyIndex];
+
+      final boolean notNull = version < 1 || currentPageBuffer.getByte() == 1;
+      if (!notNull) {
+        if (key == null)
+          // BOTH NULL
+          continue;
+        else
+          return 1;
+      }
+
+      if (key == null)
+        return -1;
+
+      if (binaryKeyTypes[keyIndex] == BinaryTypes.TYPE_STRING) {
+        // OPTIMIZATION: SPECIAL CASE, LAZY EVALUATE BYTE PER BYTE THE STRING
+        result = comparator.compareBytes((byte[]) key, currentPageBuffer);
+      } else {
+        // Keys are serialized in clear (see writeKeys): read them back without decryption. The bytes are read with the
+        // STORAGE type and the resulting value compared under the DECLARED one, which is what makes the compressed RID
+        // encoding order-preserving: only the number of bytes changes, never the value the comparator sees.
+        final Object keyValue = serializer.deserializeValue(database, currentPageBuffer, storageKeyTypes[keyIndex], null, false);
+        result = comparator.compare(key, binaryKeyTypes[keyIndex], keyValue, binaryKeyTypes[keyIndex]);
+      }
+
+      if (result != 0)
+        break;
+    }
+
+    return result;
+  }
+
+  protected int getHeaderSize(final int pageNum) {
+    int size = INT_SERIALIZED_SIZE + INT_SERIALIZED_SIZE + BYTE_SERIALIZED_SIZE + INT_SERIALIZED_SIZE;
+    if (pageNum == 0)
+      // storageKeyTypes, not binaryKeyTypes: this sizes what page 0 actually persists. The two arrays always have
+      // the same length, so this is a readability fix, not a behaviour change.
+      size += INT_SERIALIZED_SIZE + BYTE_SERIALIZED_SIZE + storageKeyTypes.length;
+
+    return size;
+  }
+
+  public static int compareKeys(final BinaryComparator comparator, final byte[] keyTypes, final Object[] keys1,
+      final Object[] keys2) {
+    final int minKeySize = Math.min(keys1.length, keys2.length);
+
+    for (int k = 0; k < minKeySize; ++k) {
+      final int result = comparator.compare(keys1[k], keyTypes[k], keys2[k], keyTypes[k]);
+      if (result < 0)
+        return -1;
+      else if (result > 0)
+        return 1;
+    }
+    return 0;
+  }
+
+  private int writeEntryValues(final Binary buffer, final Object[] values, final int availableSpaceInPage) {
+    // WRITE NUMBER OF VALUES
+    serializer.serializeValue(database, buffer, BinaryTypes.TYPE_INT, values.length);
+
+    // WRITE VALUES
+    for (int i = 0; i < values.length; ++i) {
+      serializer.serializeValue(database, buffer, valueType, values[i]);
+      if (storeTermFrequency)
+        writeTermFrequency(buffer, values[i]);
+      // Overflow check AFTER the whole i-th entry (RID + optional tf/docLength varints) is in the buffer: the entry is written as
+      // a unit, never split. On overflow we return i (= i complete entries the caller may keep), but the buffer now physically
+      // holds i+1 entries' bytes. That trailing entry is harmless: callers re-serialize from scratch (writeEntryMultipleValues
+      // clears the buffer and rewrites the kept subset before committing to a page), so the over-written bytes are discarded.
+      if (buffer.size() > availableSpaceInPage)
+        return i;
+    }
+    return values.length;
+  }
+
+  private void writeEntryValue(final Binary buffer, final Object value) {
+    // WRITE NUMBER OF VALUES
+    serializer.serializeValue(database, buffer, BinaryTypes.TYPE_INT, 1);
+
+    // WRITE VALUES
+    serializer.serializeValue(database, buffer, valueType, value);
+    if (storeTermFrequency)
+      writeTermFrequency(buffer, value);
+  }
+
+  /**
+   * Appends the BM25 per-posting statistics (term frequency and document length) right after the serialized RID. Values that are
+   * not {@link FullTextPostingRID} (e.g. deletion markers and compacted root-page pointers) carry no statistics and are written as
+   * zeroes so the on-disk layout stays uniform and symmetric with {@link #readEntryValues(Binary)}.
+   * <p>
+   * Alignment invariant: a given index instance writes and reads every page - leaf <i>and</i> compacted root - with the same
+   * {@link #storeTermFrequency} flag, so the two zero varints written here for a root-page pointer are always consumed back by
+   * {@link #readEntryValue(Binary)}. The pointer is reconstructed as a {@code FullTextPostingRID(tf=0, docLength=0)} (its bucket id
+   * is non-negative), but the compacted-root read path uses only its position (the target page number), so this is harmless.
+   */
+  private void writeTermFrequency(final Binary buffer, final Object value) {
+    if (value instanceof FullTextPostingRID posting) {
+      buffer.putUnsignedNumber(posting.getTf());
+      buffer.putUnsignedNumber(posting.getDocLength());
+    } else {
+      buffer.putUnsignedNumber(0);
+      buffer.putUnsignedNumber(0);
+    }
+  }
+
+  protected RID[] readEntryValues(final Binary buffer) {
+    final int items = (int) serializer.deserializeValue(database, buffer, BinaryTypes.TYPE_INT, null);
+
+    final RID[] rids = new RID[items];
+
+    for (int i = 0; i < rids.length; ++i)
+      rids[i] = readEntryValue(buffer);
+
+    return rids;
+  }
+
+  private void readEntryValues(final Binary buffer, final List<RID> list) {
+    final int items = (int) serializer.deserializeValue(database, buffer, BinaryTypes.TYPE_INT, null);
+
+    for (int i = 0; i < items; ++i)
+      list.add(readEntryValue(buffer));
+  }
+
+  /**
+   * Reads a single posting value, reconstructing a {@link FullTextPostingRID} when {@link #storeTermFrequency} is enabled so full-text
+   * scoring can read the term frequency and document length back from the cursor without an extra lookup.
+   */
+  private RID readEntryValue(final Binary buffer) {
+    final RID rid = (RID) serializer.deserializeValue(database, buffer, valueType, null);
+    if (!storeTermFrequency)
+      return rid;
+
+    // The tf/docLength varints are present for every stored value, so they must always be read to keep the buffer aligned.
+    // Narrowed to int: tf and docLength are token counts within one document, so they fit comfortably in a (signed) int - a
+    // document with > ~2.1 billion analyzed tokens is not representable and the FullTextPostingRID constructor would reject the
+    // wrapped-negative value. If postings ever need to carry a larger statistic, widen these to long here and at the write side.
+    final int tf = (int) buffer.getUnsignedNumber();
+    final int docLength = (int) buffer.getUnsignedNumber();
+    // Deletion markers (negative bucket id) carry no real statistics; keep them as a plain RID so nothing downstream mistakes a
+    // marker for a scorable posting (the marker's tf/docLength are 0 and are discarded here).
+    if (rid.getBucketId() < 0)
+      return rid;
+    return new FullTextPostingRID(database, rid.getBucketId(), rid.getPosition(), tf, docLength);
+  }
+
+  protected List<RID> readAllValuesFromResult(final Binary currentPageBuffer, final LookupResult result) {
+    final List<RID> allValues = new ArrayList<>();
+    for (int i = 0; i < result.valueBeginPositions.length; ++i) {
+      currentPageBuffer.position(result.valueBeginPositions[i]);
+      readEntryValues(currentPageBuffer, allValues);
+    }
+    return allValues;
+  }
+
+  protected int getCount(final BasePage currentPage) {
+    return currentPage.readInt(INT_SERIALIZED_SIZE);
+  }
+
+  protected void setCount(final MutablePage currentPage, final int newCount) {
+    currentPage.writeInt(INT_SERIALIZED_SIZE, newCount);
+  }
+
+  /**
+   * Verifies that the keys physically stored in a page are in non-decreasing order according to the comparator the
+   * lookup uses. Every page of an LSM index (mutable page, compacted leaf, compacted root) is a sorted array, so a
+   * violation means the page was written under a different key order than the one the reader applies: the binary
+   * search then stops short of the matching range (rows silently missing from a lookup) or lands on an unrelated one
+   * (foreign rows returned). Indexes written before #5321 - where the string seek compared bytes as signed while the
+   * rest of the engine compared them unsigned - are left in exactly this state when a key holds multi-byte UTF-8
+   * characters, and they stay wrong after an upgrade until they are rebuilt.
+   *
+   * @return the number of violations found (only the first {@code maxProblems} are described in {@code problems})
+   */
+  protected int checkKeyOrderInPage(final BasePage page, final int count, final List<String> problems, final int maxProblems) {
+    if (count < 2)
+      return 0;
+
+    final int pageNumber = page.getPageId().getPageNumber();
+    final Binary pageBuffer = new Binary(page.slice());
+
+    int violations = 0;
+    try {
+      Object[] previous = getKeyInPagePosition(pageNumber, pageBuffer, 0);
+      for (int i = 1; i < count; ++i) {
+        final Object[] current = getKeyInPagePosition(pageNumber, pageBuffer, i);
+        // A null component has no defined position in the comparator, so a pair holding one is not evidence of disorder.
+        if (!hasNull(previous) && !hasNull(current) && compareKeys(comparator, binaryKeyTypes, previous, current) > 0) {
+          ++violations;
+          if (problems != null && problems.size() < maxProblems)
+            problems.add(
+                "page " + pageNumber + " entry " + i + ": key " + Arrays.toString(current) + " is stored after the greater key "
+                    + Arrays.toString(previous) + " (the physical key order does not match the current comparator)");
+        }
+        previous = current;
+      }
+    } catch (final Exception e) {
+      ++violations;
+      if (problems != null && problems.size() < maxProblems)
+        problems.add("page " + pageNumber + ": keys cannot be read (" + e.getMessage() + ")");
+    }
+
+    return violations;
+  }
+
+  private static boolean hasNull(final Object[] keys) {
+    for (int i = 0; i < keys.length; ++i)
+      if (keys[i] == null)
+        return true;
+    return false;
+  }
+
+  /**
+   * Walks every page of this component checking the physical key order (see
+   * {@link #checkKeyOrderInPage(BasePage, int, List, int)}). It reads the whole index, so it belongs to CHECK
+   * DATABASE and not to the open path, which uses the bounded check on the compacted root pages instead.
+   */
+  public List<String> checkKeyOrder(final int maxProblems) {
+    final List<String> problems = new ArrayList<>();
+    final int totalPages = getCheckablePages();
+
+    for (int pageNumber = 0; pageNumber < totalPages && problems.size() < maxProblems; ++pageNumber) {
+      try {
+        final BasePage page = database.getPageManager()
+            .getImmutablePage(new PageId(database, file.getFileId(), pageNumber), pageSize, false, true);
+        checkKeyOrderInPage(page, getCount(page), problems, maxProblems);
+      } catch (final Exception e) {
+        problems.add("page " + pageNumber + " cannot be read (" + e.getMessage() + ")");
+      }
+    }
+
+    return problems;
+  }
+
+  /**
+   * Number of pages {@link #checkKeyOrder(int)} may inspect. By default every physical page, but
+   * components whose readers see only a published subset (the compacted sub-index, whose in-flight
+   * compaction pages are flushed before page 0's counter announces them) narrow it to match reader
+   * visibility, so the check never mistakes a not-yet-published page for corruption.
+   */
+  protected int getCheckablePages() {
+    return getTotalPages();
+  }
+
+  public void setStoreTermFrequency(final boolean storeTermFrequency) {
+    this.storeTermFrequency = storeTermFrequency;
+  }
+
+  public boolean isStoreTermFrequency() {
+    return storeTermFrequency;
+  }
+
+  protected boolean isMutable(final BasePage currentPage) {
+    return currentPage.readByte(INT_SERIALIZED_SIZE + INT_SERIALIZED_SIZE) == 1;
+  }
+
+  protected void setMutable(final MutablePage currentPage, final boolean mutable) {
+    currentPage.writeByte(INT_SERIALIZED_SIZE + INT_SERIALIZED_SIZE, (byte) (mutable ? 1 : 0));
+  }
+
+  protected void checkForNulls(final Object[] keys) {
+    checkForNulls(nullStrategy, mainIndex.getTypeName(), mainIndex.getPropertyNames(), keys);
+  }
+
+  /**
+   * Refuses a key with a null component when the strategy is ERROR. Shared with the hash index so both report the same message.
+   */
+  public static void checkForNulls(final NULL_STRATEGY nullStrategy, final String typeName, final List<String> propertyNames,
+      final Object[] keys) {
+    if (nullStrategy != NULL_STRATEGY.ERROR)
+      return;
+
+    if (keys != null)
+      for (int i = 0; i < keys.length; ++i)
+        if (keys[i] == null)
+          throw new IllegalArgumentException(
+              "Indexed key " + typeName + propertyNames + " cannot be NULL (" + Arrays.toString(keys) + ")");
+  }
+
+  protected boolean lookupInPageAndAddInResultset(final BasePage currentPage, final Binary currentPageBuffer, final int count,
+      final Object[] originalKeys, final Object[] convertedKeys, final int limit, final Set<IndexCursorEntry> set,
+      final Set<TransactionIndexContext.ComparableKey> removedKeys, final RidHashSet deletedRIDs) {
+    final LookupResult result = lookupInPage(currentPage.getPageId().getPageNumber(), count, currentPageBuffer, convertedKeys, 1);
+    if (result.found) {
+      // REAL ALL THE ENTRIES
+      final List<RID> allValues = readAllValuesFromResult(currentPageBuffer, result);
+
+      // #4945: deletedRIDs is threaded from the caller across pages and the compacted sub-index, exactly like
+      // removedKeys. For a non-unique index a per-RID tombstone and its ADD frequently live in different pages,
+      // so a page-local deletedRIDs set resurrected the deleted RID once the walk reached the older page.
+      final TransactionIndexContext.ComparableKey keys = new TransactionIndexContext.ComparableKey(convertedKeys);
+
+      // START FROM THE LAST ENTRY
+      for (int i = allValues.size() - 1; i > -1; --i) {
+        final RID rid = allValues.get(i);
+
+        if (rid.getBucketId() < 0) {
+          // Two different deletion markers share the negative-bucketId encoding - see LSMTreeIndexCursor#next() and
+          // LSMTreeIndexCompactor#compactFull(), which resolve the same on-disk history and must stay in agreement
+          // with this method (issue #7765):
+          //   - REMOVED_ENTRY_RID = (-1, -1): a KEY-WIDE tombstone (remove(keys) with no RID), which kills every
+          //     RID at this key written before it, on EVERY index - not only a unique one. Decoding it through
+          //     getOriginalRID() would answer (-1, -1) again, matching no real record, and a per-RID
+          //     deletedRIDs-only check would then be a no-op for it.
+          //   - anything else: a PER-RID tombstone, which only removes that one RID.
+          if (rid.getBucketId() == -1 && rid.getPosition() == -1) {
+            removedKeys.add(keys);
+          } else {
+            deletedRIDs.add(getOriginalRID(rid));
+          }
+          continue;
+        }
+
+        // The walk is newest-to-oldest, so a key-wide tombstone already seen suppresses only the older entries
+        // still to come - a newer INSERT at the same key, visited earlier in this loop, is unaffected.
+        if (removedKeys.contains(keys)) {
+          // Skipping rid because key is in removedKeys
+          continue;
+        }
+
+        // For all indexes, check if this specific RID has been deleted
+        if (deletedRIDs.contains(rid)) {
+          // Skipping rid because it is in deletedRIDs
+          continue;
+        }
+
+        set.add(new IndexCursorEntry(originalKeys, rid, 1));
+
+        if (limit > -1 && set.size() >= limit) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  protected int getValuesFreePosition(final BasePage currentPage) {
+    return currentPage.readInt(0);
+  }
+
+  protected void setValuesFreePosition(final MutablePage currentPage, final int newValuesFreePosition) {
+    currentPage.writeInt(0, newValuesFreePosition);
+  }
+
+  protected RID getOriginalRID(final RID rid) {
+    return new RID((rid.getBucketId() * -1) - 2, rid.getPosition());
+  }
+
+  private int findEntryOfSameKey(final Binary currentPageBuffer, final Object[] keys, final int startIndexArray, int mid, int start,
+      int end, int step) {
+    int result;
+    for (int i = start; i != end; i += step) {
+      currentPageBuffer.position(currentPageBuffer.getInt(startIndexArray + (i * INT_SERIALIZED_SIZE)));
+
+      result = 1;
+      for (int keyIndex = 0; keyIndex < keys.length; ++keyIndex) {
+        final boolean notNull = version < 1 || currentPageBuffer.getByte() == 1;
+        if (!notNull) {
+          // #4947 (pre-existing corruption): the stored component is NULL. Breaking here with the PREVIOUS
+          // component's result (0 when the prefix matched) declared (k,null) the "same key" as (k,v), and
+          // the purpose-1 caller then applied MID's key size to every pointer of the run - (k,null)'s key
+          // is shorter, so its value position landed mid-bytes and the read underflowed. Same key only if
+          // the search component is null too; otherwise nulls sort LOW, matching compareKey().
+          result = keys[keyIndex] == null ? 0 : 1;
+          if (result != 0)
+            break;
+          continue;
+        }
+
+        if (keys[keyIndex] == null) {
+          // Search component null vs stored non-null: not the same key (nulls sort LOW). The old code fed
+          // the null into compareBytes/compare below - an NPE for string keys.
+          result = -1;
+          break;
+        }
+
+        final byte keyType = binaryKeyTypes[keyIndex];
+        if (keyType == BinaryTypes.TYPE_STRING) {
+          // OPTIMIZATION: SPECIAL CASE, LAZY EVALUATE BYTE PER BYTE THE STRING
+          result = comparator.compareBytes((byte[]) keys[keyIndex], currentPageBuffer);
+        } else {
+          // Keys are serialized in clear (see writeKeys): read them back without decryption.
+          final Object key = serializer.deserializeValue(database, currentPageBuffer, storageKeyTypes[keyIndex], null, false);
+          result = comparator.compare(keys[keyIndex], keyType, key, keyType);
+        }
+
+        if (result != 0)
+          break;
+      }
+
+      if (result == 0) {
+        mid = i;
+        statsAdjacentSteps.incrementAndGet();
+      } else
+        break;
+    }
+    return mid;
+  }
+
+  protected int findFirstEntryOfSameKey(final Binary currentPageBuffer, final Object[] keys, final int startIndexArray, int mid) {
+    return findEntryOfSameKey(currentPageBuffer, keys, startIndexArray, mid, mid - 1, -1, -1);
+  }
+
+  protected int findLastEntryOfSameKey(final int count, final Binary currentPageBuffer, final Object[] keys,
+      final int startIndexArray, int mid) {
+    return findEntryOfSameKey(currentPageBuffer, keys, startIndexArray, mid, mid + 1, count, 1);
+  }
+
+  /**
+   * Serializes a key into {@code scratch} for hashing (#5517), so a hash of those bytes means the same thing on the
+   * compaction path and on the lookup path. Returns null - "not hashable" - for anything but a complete key, because a
+   * partial key is a range and no hash can answer for a range.
+   * <p>
+   * It is NOT simply {@link #writeKeys}: a hash needs bytes that are equal whenever the INDEX considers the keys equal,
+   * and for one type - DECIMAL - the serialized form is stricter than the comparator. That reconciliation lives in
+   * {@link BinaryComparator#canonicalizeForByteEquality(Object[])}, shared with the HASH index, which has the same
+   * hazard over its whole key path rather than only in a bloom filter (issue #7767).
+   * <p>
+   * Applied to the HASH only here: the bytes written into a page are untouched.
+   */
+  Binary serializeKeyForHashing(final Binary scratch, final Object[] convertedKeys) {
+    if (convertedKeys == null || convertedKeys.length != binaryKeyTypes.length)
+      return null;
+
+    scratch.clear();
+    writeKeys(scratch, BinaryComparator.canonicalizeForByteEquality(convertedKeys));
+    return scratch;
+  }
+
+  /** The bytes a series compacted before negative zero was canonicalised hashed for the same key (issue #8920), as written. */
+  Binary serializeKeyAsWrittenForHashing(final Binary scratch, final Object[] keys) {
+    if (keys == null || keys.length != binaryKeyTypes.length)
+      return null;
+
+    scratch.clear();
+    writeKeys(scratch, keys);
+    return scratch;
+  }
+
+  private void writeKeys(final Binary buffer, final Object[] keys) {
+    // WRITE KEYS
+    for (int i = 0; i < binaryKeyTypes.length; ++i) {
+      final Object value = keys[i];
+
+      if (value == null)
+        // WRITE 0 IF NULL
+        buffer.putByte((byte) 0);
+      else {
+        // WRITE 1 + THE ACTUAL VALUE
+        buffer.putByte((byte) 1);
+        // Index keys must be deterministic (issue #5142/#4137): encryption uses a fresh random IV per call, so encrypting
+        // keys would yield different ciphertext each time and break the ordered key comparison. Keys are always serialized
+        // in clear; the record content they point to remains encrypted.
+        serializer.serializeValue(database, buffer, storageKeyTypes[i], value, false);
+      }
+    }
+  }
+}

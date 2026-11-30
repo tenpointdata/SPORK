@@ -40,6 +40,10 @@ import com.arcadedb.function.sql.geo.SQLFunctionGeoCrosses;
 import com.arcadedb.function.sql.geo.SQLFunctionGeoDisjoint;
 import com.arcadedb.function.sql.geo.SQLFunctionGeoDistance;
 import com.arcadedb.function.sql.geo.SQLFunctionGeoDWithin;
+import com.arcadedb.function.sql.geo.SQLFunctionGeoDWithinMeters;
+import com.arcadedb.function.sql.geo.SQLFunctionGeoHash;
+import com.arcadedb.function.sql.geo.SQLFunctionGeoHashCover;
+import com.arcadedb.function.sql.geo.SQLFunctionGeoNearest;
 import com.arcadedb.function.sql.geo.SQLFunctionGeoEnvelope;
 import com.arcadedb.function.sql.geo.SQLFunctionGeoEquals;
 import com.arcadedb.function.sql.geo.SQLFunctionGeoGeomFromText;
@@ -69,6 +73,10 @@ import com.arcadedb.function.sql.graph.SQLFunctionOutE;
 import com.arcadedb.function.sql.graph.SQLFunctionCypherRID;
 import com.arcadedb.function.sql.graph.SQLFunctionOutV;
 import com.arcadedb.function.sql.graph.SQLFunctionShortestPath;
+import com.arcadedb.function.sql.history.SQLFunctionHistoryAsOf;
+import com.arcadedb.function.sql.history.SQLFunctionHistoryEdges;
+import com.arcadedb.function.sql.history.SQLFunctionHistoryOf;
+import com.arcadedb.function.sql.history.SQLFunctionHistoryPurge;
 import com.arcadedb.function.sql.math.SQLFunctionAbsoluteValue;
 import com.arcadedb.function.sql.math.SQLFunctionAverage;
 import com.arcadedb.function.sql.math.SQLFunctionCount;
@@ -95,8 +103,19 @@ import com.arcadedb.function.sql.misc.SQLFunctionEnsureLabelTypes;
 import com.arcadedb.function.sql.misc.SQLFunctionIf;
 import com.arcadedb.function.sql.misc.SQLFunctionIfEmpty;
 import com.arcadedb.function.sql.misc.SQLFunctionIfNull;
+import com.arcadedb.function.sql.misc.SQLFunctionSelectionRids;
 import com.arcadedb.function.sql.misc.SQLFunctionUUID;
 import com.arcadedb.function.sql.misc.SQLFunctionVersion;
+import com.arcadedb.function.sql.similarity.SQLFunctionHammingBandKeys;
+import com.arcadedb.function.sql.similarity.SQLFunctionHammingDistance;
+import com.arcadedb.function.sql.similarity.SQLFunctionHammingProbeKeys;
+import com.arcadedb.function.sql.similarity.SQLFunctionImagePdq;
+import com.arcadedb.function.sql.similarity.SQLFunctionImagePerceptualHash;
+import com.arcadedb.function.sql.similarity.SQLFunctionImageQuality;
+import com.arcadedb.function.sql.similarity.SQLFunctionStyleFingerprint;
+import com.arcadedb.function.sql.similarity.SQLFunctionStyleProfile;
+import com.arcadedb.function.sql.similarity.SQLFunctionStyleSimilarity;
+import com.arcadedb.function.sql.similarity.SQLFunctionStyleVector;
 import com.arcadedb.function.sql.text.SQLFunctionConcat;
 import com.arcadedb.function.sql.text.SQLFunctionFormat;
 import com.arcadedb.function.sql.text.SQLFunctionSearchFields;
@@ -213,6 +232,9 @@ public final class DefaultSQLFunctionFactory extends SQLFunctionFactoryTemplate 
     register(SQLFunctionGeoBuffer.NAME, new SQLFunctionGeoBuffer());
     register(SQLFunctionGeoEnvelope.NAME, new SQLFunctionGeoEnvelope());
     register(SQLFunctionGeoDistance.NAME, new SQLFunctionGeoDistance());
+    register(SQLFunctionGeoNearest.NAME, new SQLFunctionGeoNearest());
+    register(SQLFunctionGeoHash.NAME, new SQLFunctionGeoHash());
+    register(SQLFunctionGeoHashCover.NAME, new SQLFunctionGeoHashCover());
     register(SQLFunctionGeoArea.NAME, new SQLFunctionGeoArea());
     register(SQLFunctionGeoAsText.NAME, new SQLFunctionGeoAsText());
     register(SQLFunctionGeoAsGeoJson.NAME, new SQLFunctionGeoAsGeoJson());
@@ -224,6 +246,7 @@ public final class DefaultSQLFunctionFactory extends SQLFunctionFactoryTemplate 
     register(SQLFunctionGeoCrosses.NAME, new SQLFunctionGeoCrosses());
     register(SQLFunctionGeoDisjoint.NAME, new SQLFunctionGeoDisjoint());
     register(SQLFunctionGeoDWithin.NAME, new SQLFunctionGeoDWithin());
+    register(SQLFunctionGeoDWithinMeters.NAME, new SQLFunctionGeoDWithinMeters());
     register(SQLFunctionGeoEquals.NAME, new SQLFunctionGeoEquals());
     register(SQLFunctionGeoIntersects.NAME, new SQLFunctionGeoIntersects());
     register(SQLFunctionGeoOverlaps.NAME, new SQLFunctionGeoOverlaps());
@@ -271,8 +294,15 @@ public final class DefaultSQLFunctionFactory extends SQLFunctionFactoryTemplate 
     register(SQLFunctionBoolAnd.NAME, SQLFunctionBoolAnd.class);
     register(SQLFunctionBoolOr.NAME, SQLFunctionBoolOr.class);
     register(SQLFunctionCoalesce.NAME, new SQLFunctionCoalesce());
+    register(SQLFunctionSelectionRids.NAME, new SQLFunctionSelectionRids());
     register(SQLFunctionDecode.NAME, new SQLFunctionDecode());
     register(SQLFunctionEncode.NAME, new SQLFunctionEncode());
+
+    // Native record versioning
+    register(SQLFunctionHistoryOf.NAME, new SQLFunctionHistoryOf());
+    register(SQLFunctionHistoryAsOf.NAME, new SQLFunctionHistoryAsOf());
+    register(SQLFunctionHistoryEdges.NAME, new SQLFunctionHistoryEdges());
+    register(SQLFunctionHistoryPurge.NAME, new SQLFunctionHistoryPurge());
     register(SQLFunctionIf.NAME, new SQLFunctionIf());
     register(SQLFunctionIfEmpty.NAME, new SQLFunctionIfEmpty());
     register(SQLFunctionIfNull.NAME, new SQLFunctionIfNull());
@@ -378,6 +408,18 @@ public final class DefaultSQLFunctionFactory extends SQLFunctionFactoryTemplate 
     register(SQLFunctionVectorNeighbors.NAME, new SQLFunctionVectorNeighbors());
     register(SQLFunctionVectorSparseNeighbors.NAME, new SQLFunctionVectorSparseNeighbors());
     register(SQLFunctionVectorFuse.NAME, new SQLFunctionVectorFuse());
+
+    // Stylometry, perceptual image hashes and Hamming band keys (docs/spork/06-stylometry-perceptual-hash.md)
+    register(SQLFunctionStyleVector.NAME, new SQLFunctionStyleVector());
+    register(SQLFunctionStyleFingerprint.NAME, new SQLFunctionStyleFingerprint());
+    register(SQLFunctionStyleProfile.NAME, new SQLFunctionStyleProfile());
+    register(SQLFunctionStyleSimilarity.NAME, new SQLFunctionStyleSimilarity());
+    register(SQLFunctionImagePerceptualHash.NAME, new SQLFunctionImagePerceptualHash());
+    register(SQLFunctionImageQuality.NAME, new SQLFunctionImageQuality());
+    register(SQLFunctionImagePdq.NAME, new SQLFunctionImagePdq());
+    register(SQLFunctionHammingDistance.NAME, new SQLFunctionHammingDistance());
+    register(SQLFunctionHammingBandKeys.NAME, new SQLFunctionHammingBandKeys());
+    register(SQLFunctionHammingProbeKeys.NAME, new SQLFunctionHammingProbeKeys());
 
     reflectionFactory = new SQLFunctionReflectionFactory(this);
     builtInFunctions = Map.copyOf(getFunctions());

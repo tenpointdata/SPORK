@@ -293,11 +293,6 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
    * coalescing of adjacent frontier cells can be measured against one scan per cell on the same index.
    */
   GeoIndexCursor newCursor(final Object[] keys, final Shape searchShape, final boolean coalesceFrontierRuns) {
-    // Determine the detail level for the query (same heuristic as RecursivePrefixTreeStrategy)
-    final SpatialArgs args = new SpatialArgs(SpatialOperation.Intersects, searchShape);
-    final double distErr = args.resolveDistErr(GeoUtils.getSpatialContext(), strategy.getDistErrPct());
-    final int detailLevel = grid.getLevelForDistance(distErr);
-
     // #5601: the covering cells are walked LAZILY, one underlying scan open at a time, instead of draining every cell
     // into a candidate set before the caller sees the first row. A wide-area query resolves into thousands of cells,
     // and a consumer that stops early no longer pays for the ones it never reached.
@@ -305,7 +300,18 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     // that the SQL geo.* predicate re-checks, so truncating it here would drop rows that would have survived the
     // filter - silently, and only on some queries. The caller applies the limit to the FILTERED rows instead, which
     // now stops this cursor at the right place rather than after the fact.
-    return new GeoIndexCursor(keys, newCoveringCellWalk(searchShape, detailLevel), cellCursors, coalesceFrontierRuns);
+    return new GeoIndexCursor(keys, newCoveringCellWalk(searchShape), cellCursors, coalesceFrontierRuns);
+  }
+
+  /**
+   * The covering cells of a search shape, in the order {@link GeoIndexCursor} scans them. Package-private so a test can place
+   * records under the exact cells, and runs of cells, a query reads.
+   */
+  GeoCoveringCellWalk newCoveringCellWalk(final Shape searchShape) {
+    // Determine the detail level for the query (same heuristic as RecursivePrefixTreeStrategy)
+    final SpatialArgs args = new SpatialArgs(SpatialOperation.Intersects, searchShape);
+    final double distErr = args.resolveDistErr(GeoUtils.getSpatialContext(), strategy.getDistErrPct());
+    return newCoveringCellWalk(searchShape, grid.getLevelForDistance(distErr));
   }
 
   /** The scans {@link GeoIndexCursor} opens on this index: one cell, or one run of adjacent frontier cells. */
@@ -345,8 +351,43 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
   IndexCursor openFrontierRunCursor(final String firstToken, final String lastToken) {
     assert isAsciiToken(firstToken) && isAsciiToken(lastToken) :
         "a FRONTIER token must be ASCII for the prefix range scan bound to hold: " + firstToken + ", " + lastToken;
-    return underlyingIndex.range(true, new Object[] { firstToken }, true,
-        new Object[] { lastToken + PREFIX_SCAN_UPPER_BOUND }, true);
+    // The range cursor merges the current transaction's pending entries itself, over the whole range (LSMTreeIndexCursor,
+    // #5055, #6927, rules in PendingIndexRemovals): a record written earlier in the transaction is a candidate, and a committed
+    // entry the transaction removed - a record it deleted or moved - is not, so its RID is never loaded. Merging them a second
+    // time here only read every pending entry twice
+    return underlyingIndex.range(true, new Object[] { firstToken }, true, new Object[] { lastToken + PREFIX_SCAN_UPPER_BOUND }, true);
+  }
+
+  /**
+   * Every entry of the cells at or below {@code token}, in key order, for the nearest-neighbour walk
+   * ({@link GeoNearestSearch}): one prefix range scan, whatever the layout. The legacy FULL layout stores the whole ancestor
+   * chain of each cell, so every record below the cell carries the cell's own plain token, which sorts first in the range:
+   * the scan starts after it, at the leaf form {@code token+}, and the records are met through their deeper cells instead.
+   * Like every range scan of the index, it answers the current transaction's pending entries too, see
+   * {@link #openFrontierRunCursor}.
+   */
+  IndexCursor openNearestCellRange(final String token) {
+    return underlyingIndex.range(true, new Object[] { nearestCellRangeStart(token) }, true,
+        new Object[] { token + PREFIX_SCAN_UPPER_BOUND }, true);
+  }
+
+  private String nearestCellRangeStart(final String token) {
+    return tokenization == GeoIndexMetadata.TOKENIZATION.FULL ? token + '+' : token;
+  }
+
+  /**
+   * The entries of the shapes whose decomposition stopped AT the cell {@code token}, which no cell below it holds: its plain
+   * token on the FRONTIER layout, its leaf form {@code token+} on the legacy FULL one.
+   */
+  IndexCursor openNearestCellOwnEntries(final String token) {
+    return underlyingIndex.get(new Object[] { tokenization == GeoIndexMetadata.TOKENIZATION.FULL ? token + '+' : token });
+  }
+
+  /** Whether {@code key}, met in the range of {@link #openNearestCellRange}, is one of the cell's own entries. */
+  boolean isNearestCellOwnKey(final String key, final String token) {
+    if (tokenization != GeoIndexMetadata.TOKENIZATION.FULL)
+      return key.equals(token);
+    return key.length() == token.length() + 1 && key.charAt(token.length()) == '+' && key.startsWith(token);
   }
 
   @Override

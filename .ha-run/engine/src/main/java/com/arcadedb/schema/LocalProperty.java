@@ -1,0 +1,494 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.schema;
+
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DocumentValidator;
+import com.arcadedb.database.DocumentValidator.RegexpUsability;
+import com.arcadedb.engine.timeseries.ColumnDefinition;
+import com.arcadedb.exception.SchemaException;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.parser.Expression;
+import com.arcadedb.security.SecurityDatabaseUser;
+
+import java.util.*;
+import java.util.logging.Level;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
+
+public class LocalProperty extends AbstractProperty {
+
+  /**
+   * The CUSTOM key a user reaches for when trying to turn an existing property into a time-series column, as in
+   * {@code ALTER PROPERTY Reading.value CUSTOM role = "FIELD"}.
+   */
+  private static final String TIMESERIES_ROLE_CUSTOM_KEY = "role";
+
+  public LocalProperty(final LocalDocumentType owner, final String name, final Type type) {
+    super(owner, name, type, owner.getSchema().getDictionary().getIdByName(name, true));
+  }
+
+  /**
+   * Enforces the UPDATE_SCHEMA permission for any property-level schema mutation. No-op in embedded mode or when no
+   * current user is bound to the thread (e.g. schema load at startup, replication apply).
+   */
+  private void checkForSchemaMutation() {
+    ((DatabaseInternal) owner.getSchema().getEmbedded().getDatabase())
+        .checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+  }
+
+  /**
+   * See {@link LocalSchema#recordChange(Runnable)}: a property setter used to end in a bare save, which under HA left the
+   * constraint on the leader alone (issue #9747).
+   */
+  private void publish(final Runnable change) {
+    owner.getSchema().getEmbedded().recordChange(change);
+  }
+
+  /**
+   * A {@link Property} object outlives the DROP PROPERTY that removed it, so a caller can hold one that the type no
+   * longer declares. Writing a default through such a handle would put the dropped name back into the type's
+   * default-property cache and break the next record create - issue #6799 reached from the other side. Identity and
+   * not mere presence, so a namesake recreated in between is not written through the stale handle either.
+   */
+  private void checkStillDeclaredIn(final LocalDocumentType ownerType) {
+    if (ownerType.getPropertyIfExists(name) != this)
+      throw new SchemaException("Cannot set the default value of property '" + ownerType.getName() + "." + name
+          + "' because the property is no longer declared in the type");
+  }
+
+  @Override
+  public Property setDefaultValue(final Object defaultValue) {
+    checkForSchemaMutation();
+    final LocalDocumentType ownerType = (LocalDocumentType) owner;
+
+    // Whether the requested default happens to match the current one is not part of the caller's contract, so the
+    // refusal cannot live only on the path that publishes something: a detached handle is refused first, whatever it
+    // carries. This read is outside the schema write lock, which is all a request that writes nothing needs - the
+    // authoritative check is the one inside the publication below.
+    checkStillDeclaredIn(ownerType);
+
+    final Database database = owner.getSchema().getEmbedded().getDatabase();
+
+    // Wrapped: convert() refuses an unreadable DATE/TIME value since issue #8090, and a raw IllegalArgumentException
+    // out of the schema API says nothing about which property was being altered. getDefaultValue() already reports
+    // the evaluation-time failure as a SchemaException naming the property; this is the set-time half of the same
+    // contract.
+    final Object convertedValue;
+    try {
+      convertedValue = defaultValue instanceof String ?
+          defaultValue :
+          Type.convert(database, defaultValue, type.javaDefaultType);
+    } catch (final IllegalArgumentException e) {
+      throw new SchemaException(
+          "Error on setting the default value `" + defaultValue + "` on property '" + owner.getName() + "." + name
+              + "': " + e.getMessage(), e);
+    }
+
+    if (convertedValue != DEFAULT_NOT_SET && Property.fillsInAValue(convertedValue))
+      checkTimeSeriesAttributeHonoured("DEFAULT", "no write path of a TIMESERIES type fills in an absent column: the line protocol, "
+          + "gRPC and Prometheus remote write store an absent value as null, and so does INSERT");
+
+    // Compiled once here rather than on every record create, and before any state is touched, so a rejected default
+    // leaves the property exactly as it was. Before the "did it change?" check and not inside it: a default persisted
+    // by an earlier release is loaded without validation, so re-setting one to the same invalid text is the one case
+    // where new == old and the caller still has to be told it is invalid.
+    final Expression compiled = compileDefaultValue(convertedValue, database);
+
+    if (!Objects.equals(this.defaultValue.value(), convertedValue)) {
+      // The property's own default and the owner type's default-property cache are two views of one fact, and the
+      // other statement that changes them, DROP PROPERTY, mutates both under the schema write lock (recordFileChanges).
+      // Publishing them outside that lock let a concurrent DROP PROPERTY on the same type interleave between the two
+      // and leave the cache naming a property that no longer exists - the very state issue #6799 is about. Only the
+      // publication is serialized: conversion and validation stay outside, so a rejected default touches no state and
+      // its SchemaException reaches the caller unwrapped, and the write lock is held for two field assignments.
+      // This is why this setter takes the heavier path while setReadonly, setMandatory, setNotNull and the rest of
+      // them below just assign and save: a default is the only property attribute with a second reader-visible home,
+      // the per-type cache, and the two have to move together. Do not "harmonise" it back to a bare assignment.
+      ownerType.recordFileChanges(() -> {
+        // Re-checked here because this is the check that counts: holding the same lock as dropProperty() settles the
+        // order of the two, so whoever arrives second sees the other's result rather than a snapshot taken before it.
+        checkStillDeclaredIn(ownerType);
+
+        // A default applies to a record that does not carry the property, which no LIGHTWEIGHT edge type below this one can
+        // honour (issue #9846). A null default fills in nothing, so it is not one - neither a Java null nor the SQL
+        // DEFAULT null, kept as its text, which is how a default is taken back under such a type (issue #9975)
+        if (convertedValue != DEFAULT_NOT_SET && Property.fillsInAValue(convertedValue))
+          ownerType.checkNoLightweightEdgeTypeBelow(this, "default-valued");
+
+        // One publication, so no reader can see the new value with the old (or no) compiled expression.
+        this.defaultValue = new DefaultValue(convertedValue, compiled);
+        ownerType.setPropertyHasDefault(name, convertedValue != DEFAULT_NOT_SET);
+        return null;
+      });
+    }
+    return this;
+  }
+
+  @Override
+  public Property setOfType(final String ofType) {
+    checkForSchemaMutation();
+    final boolean changed = !Objects.equals(this.ofType, ofType);
+    if (changed) {
+      final LocalSchema schema = (LocalSchema) owner.getSchema();
+      String resolved = ofType;
+      if (type == Type.LIST || type == Type.MAP) {
+        if (Type.getTypeByName(ofType) != null) {
+          resolved = ofType.toUpperCase(Locale.ENGLISH);
+        } else {
+          if (!schema.existsType(ofType))
+            throw new SchemaException("Error on set property " + owner.getName() + "." + name + " " + type + " type to '" + ofType
+                + "' because the type is not defined");
+        }
+      } else if (type == Type.LINK || type == Type.EMBEDDED) {
+        if (schema.isSchemaLoaded() && !schema.existsType(ofType))
+          throw new SchemaException("Error on set property " + owner.getName() + "." + name + " " + type + " type to '" + ofType
+              + "' because the type is not defined");
+      }
+
+      final String newOfType = resolved;
+      publish(() -> this.ofType = newOfType);
+    }
+    return this;
+  }
+
+  @Override
+  public Property setReadonly(final boolean readonly) {
+    checkForSchemaMutation();
+    final boolean changed = !Objects.equals(this.readonly, readonly);
+    if (changed)
+      publish(() -> this.readonly = readonly);
+    return this;
+  }
+
+  @Override
+  public Property setMandatory(final boolean mandatory) {
+    checkForSchemaMutation();
+    final boolean changed = !Objects.equals(this.mandatory, mandatory);
+    if (changed)
+      publish(() -> {
+        // Checked in the session that publishes it, against the subtypes as they are under the write lock (issue #9846)
+        if (mandatory)
+          ((LocalDocumentType) owner).checkNoLightweightEdgeTypeBelow(this, "MANDATORY");
+        this.mandatory = mandatory;
+      });
+    return this;
+  }
+
+  /**
+   * Sets the constraint `not null` for the current property. If true, the property cannot be null.
+   */
+  @Override
+  public Property setNotNull(final boolean notNull) {
+    checkForSchemaMutation();
+    final boolean changed = !Objects.equals(this.notNull, notNull);
+    if (changed)
+      publish(() -> this.notNull = notNull);
+    return this;
+  }
+
+  @Override
+  public Property setHidden(final boolean hidden) {
+    checkForSchemaMutation();
+    if (hidden)
+      checkTimeSeriesAttributeHonoured("HIDDEN", "the rows of a TIMESERIES type are read from its engine, which returns every column");
+    final boolean changed = !Objects.equals(this.hidden, hidden);
+    if (changed)
+      publish(() -> this.hidden = hidden);
+    return this;
+  }
+
+  @Override
+  public Property setExternal(final boolean external) {
+    checkForSchemaMutation();
+    final boolean changed = !Objects.equals(this.external, external);
+    if (changed) {
+      final LocalDocumentType localOwner = (LocalDocumentType) owner;
+      publish(() -> {
+        if (external) {
+          // ORDERING IS LOAD-BEARING: paired buckets must exist BEFORE any reader can observe
+          // ownExternalPropertyCount > 0. hasExternalProperties() short-circuits on the counter, and the
+          // serializer's write path uses that to decide whether to route a value through the external bucket.
+          // If we incremented first and another thread saw count > 0 before ensureExternalBucketsRecursive()
+          // ran, it could try to write into a bucket that doesn't exist yet. Schema mutations are typically
+          // serialised by the schema lock, but this ordering keeps the property setter safe even without it.
+          localOwner.ensureExternalBucketsRecursive();
+          this.external = external;
+          localOwner.ownExternalPropertyCount.incrementAndGet();
+        } else {
+          // Flip the flag first so concurrent serialisations stop writing externally; the counter is the gate
+          // hasExternalProperties() consults, so decrement last to keep the "count > 0 implies bucket exists"
+          // invariant directional.
+          this.external = external;
+          localOwner.ownExternalPropertyCount.decrementAndGet();
+        }
+      });
+    }
+    return this;
+  }
+
+  @Override
+  public Property setCompression(final String compression) {
+    checkForSchemaMutation();
+    final String normalized;
+    if (compression == null || compression.isEmpty() || "none".equalsIgnoreCase(compression))
+      normalized = null;
+    else if ("fast".equalsIgnoreCase(compression) || "max".equalsIgnoreCase(compression)
+        || "auto".equalsIgnoreCase(compression))
+      normalized = compression.toLowerCase(Locale.ENGLISH);
+    else if ("lz4".equalsIgnoreCase(compression))
+      // Backwards alias: "lz4" was the original name for the fast tier; map it to "fast" so existing schema
+      // configs keep working without touching the schema.json on disk.
+      normalized = "fast";
+    else
+      throw new IllegalArgumentException(
+          "Unsupported compression '" + compression + "' (supported: none, fast, max, auto)");
+    if (!Objects.equals(this.compression, normalized)) {
+      publish(() -> this.compression = normalized);
+    }
+    return this;
+  }
+
+  @Override
+  public Property setMax(final String max) {
+    checkForSchemaMutation();
+    final boolean changed = !Objects.equals(this.max, max);
+    if (changed) {
+      checkBound(max, "Maximum");
+      publish(() -> {
+        // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976)
+        checkBound(max, "Maximum");
+        this.max = max;
+      });
+    }
+    return this;
+  }
+
+  @Override
+  public Property setMin(final String min) {
+    checkForSchemaMutation();
+    final boolean changed = !Objects.equals(this.min, min);
+    if (changed) {
+      checkBound(min, "Minimum");
+      publish(() -> {
+        // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976)
+        checkBound(min, "Minimum");
+        this.min = min;
+      });
+    }
+    return this;
+  }
+
+  /**
+   * Refuses a MIN or MAX the property's type cannot use (a type with no order and no size) or cannot read (a bound the
+   * write path would fail to parse), so that an accepted declaration never makes every later write of the property fail
+   * (issue #9026). Clearing the bound ({@code null}) is always allowed.
+   * <p>
+   * A schema loaded from disk is not refused: a database written before this rule may carry such a bound, and refusing it
+   * would make the database unopenable. The load only warns, and {@code ALTER PROPERTY ... MAX null} is the remedy.
+   * <p>
+   * The refusal is an {@link IllegalArgumentException}, the exception {@code setMin}/{@code setMax} always raised for a
+   * BOOLEAN, LINK or EMBEDDED property; an unknown property TYPE is a {@link SchemaException} from {@code createProperty}.
+   */
+  private void checkBound(final String bound, final String side) {
+    if (bound == null)
+      return;
+
+    final String reason;
+    if (!DocumentValidator.isBoundApplicable(type))
+      reason = side + " value not applicable for type " + type;
+    else {
+      final String unreadable = DocumentValidator.unreadableBound(owner.getSchema().getEmbedded().getDatabase(), type, bound);
+      reason = unreadable == null ? null : side + " value '" + bound + "' of property '" + owner.getName() + "." + name + "' " + unreadable;
+    }
+    if (reason == null)
+      return;
+
+    if (owner.getSchema().getEmbedded().isReadingFromFile()) {
+      LogManager.instance().log(this, Level.WARNING,
+          "%s: the bound in the stored schema is not usable and a write of a value may fail on it. Remove it with ALTER PROPERTY `%s`.`%s` %s null",
+          reason, owner.getName(), name, side.equals("Maximum") ? "MAX" : "MIN");
+      return;
+    }
+
+    throw new IllegalArgumentException(reason);
+  }
+
+  @Override
+  public Property setRegexp(final String regexp) {
+    checkForSchemaMutation();
+    final boolean changed = !Objects.equals(getRegexp(), regexp);
+    if (changed) {
+      // the check can cost a search, so it runs before the write lock is taken, against the class a value is held as now
+      final Database database = owner.getSchema().getEmbedded().getDatabase();
+      final Class<?> heldWhenChecked = type.getJavaImplementation(database);
+      checkRegexp(regexp);
+      final Regexp compiled = Regexp.of(regexp);
+      publish(() -> {
+        // a concurrent ALTER DATABASE may have changed that class meanwhile, and only takes effect under this lock (#9976)
+        if (type.getJavaImplementation(database) != heldWhenChecked)
+          checkRegexp(regexp);
+        this.regexp = compiled;
+      });
+    }
+    return this;
+  }
+
+  /**
+   * Refuses a REGEXP the property's type cannot use (see {@link DocumentValidator#regexpUsability}) or that is not a valid
+   * pattern, so that an accepted declaration never makes every later write of the property fail (issues #9808, #9853): the
+   * REGEXP twin of {@link #checkBound}. Clearing it ({@code null}) is always allowed. A pattern on a number or a temporal
+   * that could neither be shown to match some value nor shown to match none is accepted with a warning, so the operator
+   * learns of it at the declaration and not at the first write.
+   * <p>
+   * A schema loaded from disk is not refused: a database written before this rule may carry such a pattern, and refusing it
+   * would make the database unopenable. The load only warns, and {@code ALTER PROPERTY ... REGEXP null} is the remedy. It
+   * does not search the text forms of a number or a temporal either: that is paid at the declaration, not at every open.
+   */
+  private void checkRegexp(final String regexp) {
+    if (regexp == null)
+      return;
+
+    final boolean readingFromFile = owner.getSchema().getEmbedded().isReadingFromFile();
+    final RegexpUsability usability = DocumentValidator.regexpUsability(owner.getSchema().getEmbedded().getDatabase(), type,
+        regexp, !readingFromFile);
+    String reason = usability.refusal();
+    if (reason == null && type == Type.STRING)
+      // every other type compiled it in regexpUsability, which reports an invalid pattern as its refusal
+      try {
+        Pattern.compile(regexp);
+      } catch (final PatternSyntaxException e) {
+        reason = "is not a valid regular expression: " + e.getDescription();
+      }
+
+    if (reason == null) {
+      if (usability.doubt() != null)
+        LogManager.instance().log(this, Level.WARNING,
+            "The REGEXP '%s' of property '%s.%s' %s: if no value matches it, every write of the property fails. Remove it with ALTER PROPERTY `%s`.`%s` REGEXP null",
+            regexp, owner.getName(), name, usability.doubt(), owner.getName(), name);
+      return;
+    }
+
+    reason = "The REGEXP '" + regexp + "' of property '" + owner.getName() + "." + name + "' " + reason;
+    if (readingFromFile) {
+      LogManager.instance().log(this, Level.WARNING,
+          "%s: a write of a value may fail on it. Remove it with ALTER PROPERTY `%s`.`%s` REGEXP null", reason, owner.getName(),
+          name);
+      return;
+    }
+
+    throw new IllegalArgumentException(reason);
+  }
+
+  /**
+   * Refuses {@code CUSTOM role} on a property of a TIMESERIES type.
+   * <p>
+   * A column's role is {@code ColumnDefinition.getRole()}, fixed by {@code CREATE TIMESERIES TYPE} and never read
+   * back out of a property's CUSTOM map by anything in the engine. Accepting the key stored a value that looked like
+   * it had reconfigured the column and had no effect whatsoever - the second half of issue #7567. Every other CUSTOM
+   * key stays free-form, here as everywhere else.
+   * <p>
+   * Two cases are deliberately let through, because in both the caller is getting RID of the claim rather than
+   * making it: a {@code null} value, which is how {@code ALTER PROPERTY ... CUSTOM role = null} removes the key and
+   * therefore the only way a database written before this rule can clean up the one it already stored; and the
+   * schema load itself, so such a database opens at all.
+   */
+  private void checkTimeSeriesRoleNotCustomised(final String key, final Object value) {
+    if (!(owner instanceof LocalTimeSeriesType tsType) || !TIMESERIES_ROLE_CUSTOM_KEY.equalsIgnoreCase(key))
+      return;
+
+    if (value == null || tsType.getSchema().getEmbedded().isReadingFromFile())
+      return;
+
+    final ColumnDefinition column = tsType.getTsColumn(name);
+    throw new SchemaException("Cannot set the custom value '" + key + "' on property '" + tsType.getName() + "." + name
+        + "' because the type is a TIMESERIES type: a column's role is fixed by CREATE TIMESERIES TYPE and is never "
+        + "read from property metadata"
+        + (column != null ? ", the role of '" + name + "' is " + column.getRole() : ""));
+  }
+
+  /**
+   * Refuses an attribute no path of a TIMESERIES type honours (issue #10238), the way {@link #checkTimeSeriesRoleNotCustomised}
+   * refuses {@code CUSTOM role}: accepting it stored a setting that looked like it changed what the column does and had no effect.
+   * MANDATORY, NOTNULL, MIN, MAX and REGEXP are not among them, they are held to every sample a write path appends
+   * ({@code TimeSeriesColumnConstraints}), and READONLY holds by construction, a sample being immutable.
+   * <p>
+   * A schema loaded from disk is not refused, so a database written before this rule opens; the load warns, naming the remedy.
+   */
+  private void checkTimeSeriesAttributeHonoured(final String attribute, final String why) {
+    if (!(owner instanceof LocalTimeSeriesType tsType))
+      return;
+
+    final String reason = "Cannot set " + attribute + " on property '" + tsType.getName() + "." + name
+        + "' because the type is a TIMESERIES type: " + why;
+    if (tsType.getSchema().getEmbedded().isReadingFromFile()) {
+      LogManager.instance().log(this, Level.WARNING, "%s. The attribute stored in the schema has no effect, remove it with ALTER "
+          + "PROPERTY `%s`.`%s` %s %s", reason, tsType.getName(), name, attribute, attribute.equals("HIDDEN") ? "false" : "null");
+      return;
+    }
+    throw new SchemaException(reason);
+  }
+
+  @Override
+  public Object setCustomValue(final String key, final Object value) {
+    checkForSchemaMutation();
+    checkTimeSeriesRoleNotCustomised(key, value);
+
+    // An unchanged value is not a schema change: answered here, without a recording session (under HA, a Raft round
+    // trip) for nothing
+    final Object current = custom.get(key);
+    if (Objects.equals(current, value))
+      return current;
+
+    return owner.getSchema().getEmbedded().recordFileChanges(() -> replaceCustomValue(key, value));
+  }
+
+  @Override
+  public Property rename(final String newName) {
+    checkForSchemaMutation();
+    checkStillDeclaredIn((LocalDocumentType) owner);
+    return ((LocalDocumentType) owner).renameProperty(name, newName);
+  }
+
+  /**
+   * Builds the {@link LocalProperty} that {@link LocalDocumentType#renameProperty} swaps in for this one: same
+   * owner, type and every mutable attribute, under {@code newName}. {@code name} and {@code id} are {@code final}
+   * on {@link AbstractProperty}, so a rename cannot mutate this instance in place - id in particular MUST change:
+   * it is a dictionary id resolved from the name ({@link LocalProperty#LocalProperty}), and {@code newName} gets
+   * its own, which is what makes a write under the new name land under a different key than the old one ever did.
+   */
+  LocalProperty copyWithName(final String newName) {
+    final LocalProperty copy = new LocalProperty((LocalDocumentType) owner, newName, type);
+    // unmodifiable, so the two properties can share it
+    copy.custom = custom;
+    copy.readonly = readonly;
+    copy.mandatory = mandatory;
+    copy.notNull = notNull;
+    copy.hidden = hidden;
+    copy.external = external;
+    copy.compression = compression;
+    copy.max = max;
+    copy.min = min;
+    copy.regexp = regexp;
+    copy.ofType = ofType;
+    copy.defaultValue = defaultValue;
+    return copy;
+  }
+}

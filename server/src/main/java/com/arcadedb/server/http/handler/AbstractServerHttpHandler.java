@@ -55,6 +55,8 @@ import com.arcadedb.server.http.RequestBodyTooLargeException;
 import com.arcadedb.server.http.ResultSetTooLargeException;
 import com.arcadedb.server.http.RetryLaterException;
 import com.arcadedb.server.security.ApiTokenConfiguration;
+import com.arcadedb.server.security.entry.EntryAuthenticationException;
+import com.arcadedb.server.security.entry.EntryAuthenticator;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
@@ -430,10 +432,17 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * enforces it. Names the setting so an operator reading only the error body knows which knob decided.
    */
   protected static ResultSetTooLargeException resultSetTooLarge(final int maxResultRows) {
+    return resultSetTooLarge(maxResultRows, GlobalConfiguration.SERVER_HTTP_QUERY_MAX_RESULT_ROWS);
+  }
+
+  /**
+   * The same refusal, naming the setting that set the ceiling: {@code arcadedb.server.httpQueryElevatedMaxResultRows}
+   * for a caller the elevated ceiling applies to.
+   */
+  protected static ResultSetTooLargeException resultSetTooLarge(final int maxResultRows, final GlobalConfiguration setting) {
     return new ResultSetTooLargeException(
         "The result exceeds the maximum of " + maxResultRows + " rows a single HTTP response may carry ("
-            + GlobalConfiguration.SERVER_HTTP_QUERY_MAX_RESULT_ROWS.getKey()
-            + "): narrow the query, page it with a smaller 'limit', or raise the setting", maxResultRows);
+            + setting.getKey() + "): narrow the query, page it with a smaller 'limit', or raise the setting", maxResultRows);
   }
 
   /**
@@ -769,7 +778,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         // authenticates them here, exactly as the node the client dialled already did.
       }
 
-      if (user == null) {
+      if (user == null && !authenticatesItsOwnCredential()) {
         if (isRequireAuthentication() && (authorization == null || authorization.isEmpty())) {
           exchange.setStatusCode(401);
           exchange.getResponseHeaders().put(Headers.WWW_AUTHENTICATE, "Basic");
@@ -792,6 +801,17 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
                 } catch (final ServerSecurityException ex) {
                   exchange.setStatusCode(401);
                   sendErrorResponse(exchange, 401, "Invalid or expired API token", null, null);
+                  return;
+                }
+              } else if (EntryAuthenticator.isEntryCredential(token)
+                  && httpServer.getServer().getSecurity().getEntryAuthenticator() != null) {
+                // The person's own Entry credential (docs/spork/07-entry-identity-and-audit.md): an Entry account with the
+                // groups its Entry permissions grant, refused at once when Entry has disabled or suspended it
+                try {
+                  user = httpServer.getServer().getSecurity().getEntryAuthenticator().authenticate(token);
+                } catch (final EntryAuthenticationException ex) {
+                  exchange.setStatusCode(ex.getHttpStatus());
+                  sendErrorResponse(exchange, ex.getHttpStatus(), ex.getMessage(), null, null);
                   return;
                 }
               } else {
@@ -2224,6 +2244,14 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     return true;
   }
 
+  /**
+   * True for a route whose {@code Authorization} header is not a user credential at all but one the route checks itself, such
+   * as Entry's lifecycle installation credential. The pipeline then neither authenticates the header nor binds a user.
+   */
+  protected boolean authenticatesItsOwnCredential() {
+    return false;
+  }
+
   protected ServerSecurityUser authenticate(final String userName, final String userPassword) {
     return httpServer.getServer().getSecurity().authenticate(userName, userPassword, null);
   }
@@ -2597,13 +2625,21 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * and liveness probes among them - does no authentication work whatsoever. Dispatching those too would trade a
    * cheap inline check for a thread hand-off on the server's most frequent requests.
    *
-   * @return {@code true} when the request carries a Basic {@code Authorization} header
+   * An Entry bearer is the one exception: it may cost two server-to-server reads from Entry, so it dispatches too.
+   *
+   * @return {@code true} when the request carries a Basic {@code Authorization} header or an Entry bearer
    */
   static boolean authenticationNeedsWorkerThread(final HttpServerExchange exchange) {
     final String authorization = exchange.getRequestHeaders().getFirst(Headers.AUTHORIZATION);
     // Matched the same way the authentication below does - startsWith, not equalsIgnoreCase on a split scheme - so
     // the dispatch decision and the branch it is taken for cannot drift apart.
-    return authorization != null && authorization.startsWith(AUTHORIZATION_BASIC);
+    if (authorization == null)
+      return false;
+    if (authorization.startsWith(AUTHORIZATION_BASIC))
+      return true;
+    // A bearer ArcadeDB did not issue is an Entry credential: a verdict-cache miss is two reads from Entry
+    return authorization.startsWith(AUTHORIZATION_BEARER)
+        && EntryAuthenticator.isEntryCredential(authorization.substring(AUTHORIZATION_BEARER.length()).trim());
   }
 
   /**
@@ -2800,7 +2836,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * duplicate-key details; they are bounded, non-sensitive values and are therefore emitted in every mode. The one
    * exception is the duplicated-key VALUES, which {@code classifyError} replaces in production (issue #7760). Only the
    * free-form cause chain ({@code detail}), which can carry file paths and engine internals, is concealed in
-   * production ({@code verbose == false}) so it is never leaked to a client probing endpoints. Package-private for
+   * production ({@code verbose == false}) so it is never leaked to a client probing endpoints, except the message of a
+   * client error, which says what to change in the statement ({@link #clientErrorDetail}). Package-private for
    * direct unit testing.
    */
   String buildErrorBody(final boolean verbose, final String errorMessage, final Throwable e, final String exceptionArgs,
@@ -2816,11 +2853,44 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       json.put("exceptionArgs", exceptionArgs);
 
     // The cause chain is the only free-form field: conceal it outside development/test to avoid leaking
-    // internal file paths and engine errors to a client probing endpoints.
-    if (verbose && e != null)
-      json.put("detail", encodeError(buildDetailChain(e)));
+    // internal file paths and engine errors to a client probing endpoints. A client error is the exception: its own
+    // message is the only thing that tells the caller what to change, so it is kept (never its causes).
+    if (e != null) {
+      final String detail = verbose ? buildDetailChain(e) : clientErrorDetail(e);
+      if (detail != null)
+        json.put("detail", encodeError(detail));
+    }
 
     return json.toString();
+  }
+
+  /**
+   * The longest client-error message shown in production mode. A parse error can quote the statement it could not read, and
+   * a statement can be megabytes long: the start of the message is what says what is wrong.
+   */
+  static final int MAX_CLIENT_ERROR_DETAIL_LENGTH = 2048;
+
+  /**
+   * The message production mode keeps for {@code e}, or {@code null} to conceal it. Kept only for the statement errors the
+   * caller has to fix and can never be retried as written: a statement that cannot be parsed or fails semantic validation,
+   * a schema object name that is taken, an index the schema cannot add next to an existing one, an arithmetic error or a
+   * value of the wrong type for the operation, a write on an idempotent-only path. Their messages are written by the engine
+   * for the caller and are built from the statement and from schema names, not from files, configuration or stored data.
+   * <p>
+   * Only the message of {@code e} itself, never the causes, and only for these exact families: a plain
+   * {@link IllegalArgumentException} or {@link CommandExecutionException} can carry anything, from a file path to a JDK
+   * internal, so they stay concealed (issue #5037), and {@link DuplicatedKeyException} names the stored key values, which
+   * production mode replaces in {@code exceptionArgs} for that reason (issue #7760). Package-private for unit testing.
+   */
+  static String clientErrorDetail(final Throwable e) {
+    if (!(e instanceof CommandParsingException || e instanceof FullTextQueryParseException || e instanceof AlreadyExistsException
+        || e instanceof IndexDefinitionConflictException || e instanceof ArithmeticErrorException
+        || e instanceof InvalidPropertyTypeException || e instanceof QueryNotIdempotentException))
+      return null;
+    final String message = e.getMessage();
+    if (message == null || message.isEmpty())
+      return null;
+    return message.length() > MAX_CLIENT_ERROR_DETAIL_LENGTH ? message.substring(0, MAX_CLIENT_ERROR_DETAIL_LENGTH) + "..." : message;
   }
 
   /**
