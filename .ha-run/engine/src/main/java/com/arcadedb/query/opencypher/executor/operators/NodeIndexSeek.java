@@ -1,0 +1,448 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.opencypher.executor.operators;
+
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.RID;
+import com.arcadedb.database.RecordEventsRegistry;
+import com.arcadedb.engine.Bucket;
+import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.index.ConsistentKeyLookup;
+import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.VertexType;
+import com.arcadedb.security.SecurityDatabaseUser;
+
+import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.ast.BooleanExpression;
+import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.InExpression;
+import com.arcadedb.query.opencypher.ast.LiteralExpression;
+import com.arcadedb.query.opencypher.ast.LogicalExpression;
+import com.arcadedb.query.opencypher.ast.ParameterExpression;
+import com.arcadedb.utility.RidHashSet;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.NoSuchElementException;
+
+/**
+ * Physical operator that performs an index seek for vertices.
+ * Uses a type index to efficiently find vertices matching an equality predicate.
+ *
+ * This is typically 10-1000x faster than a full table scan for selective queries.
+ *
+ * Cost: O(log N + M) where N is index size, M is matching rows
+ * Cardinality: Estimated based on selectivity
+ */
+public class NodeIndexSeek extends AbstractPhysicalOperator {
+  private final String       variable;
+  private final String       label;
+  private final String       propertyName;
+  private final Object       propertyValue;
+  private final String       indexName;
+  /** Every property of the chosen index, in key order. */
+  private final List<String> indexProperties;
+  /**
+   * The equality values covering a leading prefix of the index key, in key order. The first element
+   * corresponds to {@link #propertyName} and may be an {@link InListValues}; a list shorter than
+   * {@link #indexProperties} makes this a prefix scan instead of a single-entry lookup.
+   */
+  private final List<Object> keyValues;
+  /** Predicates reading only {@link #variable}, evaluated once per seeked vertex instead of once per expanded row. */
+  private BooleanExpression whereFilter;
+  /** Whether the statement can write a key of the index, see {@link #setStatementWritesKey}. */
+  private boolean statementWritesKey;
+
+  public NodeIndexSeek(final String variable, final String label, final String propertyName,
+                      final Object propertyValue, final String indexName,
+                      final double estimatedCost, final long estimatedCardinality) {
+    this(variable, label, propertyName, propertyValue, indexName, List.of(propertyName), List.of(propertyValue),
+        estimatedCost, estimatedCardinality);
+  }
+
+  public NodeIndexSeek(final String variable, final String label, final String propertyName,
+                      final Object propertyValue, final String indexName, final List<String> indexProperties,
+                      final List<Object> keyValues, final double estimatedCost, final long estimatedCardinality) {
+    super(estimatedCost, estimatedCardinality);
+    this.variable = variable;
+    this.label = label;
+    this.propertyName = propertyName;
+    this.propertyValue = propertyValue;
+    this.indexName = indexName;
+    this.indexProperties = indexProperties == null || indexProperties.isEmpty() ? List.of(propertyName) : indexProperties;
+    this.keyValues = keyValues == null || keyValues.isEmpty() ? List.of(propertyValue) : keyValues;
+  }
+
+  /**
+   * Adds a predicate the seek can decide on its own (issue #8537). The seek already answers the equality it was built
+   * from, but only through the index, whose key conversion is not Cypher's equality: a STRING parameter is converted to
+   * a LONG key and finds the vertex Cypher's {@code =} would reject. The predicate is therefore still evaluated, here,
+   * once per vertex the index returns, rather than dropped or left to a Filter above the expansion that re-evaluates it
+   * on every row the expansion multiplies the vertex into. Several pushed predicates are ANDed together.
+   */
+  public void pushDownFilter(final BooleanExpression filter) {
+    this.whereFilter = whereFilter == null ?
+        filter : new LogicalExpression(LogicalExpression.Operator.AND, whereFilter, filter);
+  }
+
+  public BooleanExpression getWhereFilter() {
+    return whereFilter;
+  }
+
+  /**
+   * Tells the seek that the statement can write a key of its index (issue #10251, the Halloween problem). A key shorter
+   * than the index walks the range of the entries sharing that prefix, and a write of a trailing key moves the record's
+   * entry inside that range, ahead of the cursor when the key grows: the seek then serves each vertex once, as it does
+   * across the values of an IN-list, and the entries it moved are passed over. That holds a RID per vertex served, for as
+   * long as the seek runs, only for a prefix seek of a statement that writes a key of the index. A whole key is answered
+   * at once and needs nothing.
+   */
+  public void setStatementWritesKey(final boolean statementWritesKey) {
+    this.statementWritesKey = statementWritesKey;
+  }
+
+  @Override
+  public ResultSet execute(final CommandContext context, final int nRecords) {
+    // Bounds this operator's row loop by the command deadline - see WorkGuard for why between-batches is
+    // not enough (issue #6266).
+    final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+    return new ResultSet() {
+      private TypeIndex index = null;
+      /** The index is declared on a supertype, so its cursor carries records that are not of {@link #label}. */
+      private boolean inheritedIndex = false;
+      private List<Object[]> seekKeys = null; // one key per value to seek (IN-list expands to N keys)
+      private int seekIndex = 0;
+      private boolean wholeKey = false;        // the key covers every index property: single-entry lookup
+      private IndexCursor cursor = null;
+      private RidHashSet seen = null;          // de-duplicate RIDs across multiple seek values (IN-list set semantics)
+      // The RIDs seen are charged to the heap budget all queries share (issue #9792)
+      private OperationHeapLimit seenHeapLimit = null;
+      private final List<Result> buffer = new ArrayList<>();
+      private int bufferIndex = 0;
+      private boolean initialized = false;
+      private boolean finished = false;
+      /** The last bucket whose vertices may be handed out unloaded: its READ_RECORD permission was granted, it has no listener. */
+      private int unloadedBucketId = -1;
+
+      @Override
+      public boolean hasNext() {
+        if (bufferIndex < buffer.size()) {
+          return true;
+        }
+
+        if (finished) {
+          return false;
+        }
+
+        fetchMore(nRecords > 0 ? nRecords : 100);
+        return bufferIndex < buffer.size();
+      }
+
+      @Override
+      public Result next() {
+        if (!hasNext()) {
+          throw new NoSuchElementException();
+        }
+        return buffer.get(bufferIndex++);
+      }
+
+      private void initialize() {
+        initialized = true;
+
+        final DocumentType type = context.getDatabase().getSchema().getType(label);
+        // A non-vertex type with the same name (edge/document type) matches no node pattern (issue #5194)
+        if (!(type instanceof VertexType)) {
+          finished = true;
+          return;
+        }
+
+        // Resolve the index by its whole key: a composite index is not registered under the single
+        // anchor property, and looking it up by that property alone used to yield no index and,
+        // silently, no rows at all (issue #5444).
+        index = (TypeIndex) type.getPolymorphicIndexByProperties(indexProperties);
+        if (index == null && indexProperties.size() > 1)
+          index = (TypeIndex) type.getPolymorphicIndexByProperties(propertyName);
+        if (index == null)
+          // The planner picked an index that the schema no longer offers. Returning an empty result
+          // set here would silently drop rows the query must return, so fail instead.
+          throw new CommandExecutionException(
+              "Index '" + indexName + "' on type '" + label + "' is no longer available: re-plan the query");
+
+        // An index inherited from a supertype spans every bucket in the hierarchy, so its cursor also yields
+        // the parent's own records and every sibling child's. Those are not answers to (n:label) and are
+        // dropped below - the same thing the SQL plan for this query spells as FILTER ITEMS BY TYPE (#7021).
+        inheritedIndex = Labels.isInheritedIndex(index, label);
+
+        // The prefix values are shared by every seek; only the leading value varies over an IN-list.
+        final List<Object> trailing = new ArrayList<>(keyValues.size() - 1);
+        for (int i = 1; i < keyValues.size(); i++) {
+          final Object resolved = resolveValue(keyValues.get(i));
+          if (resolved == null)
+            break; // an unresolved parameter truncates the key, degrading the seek to a shorter prefix
+          trailing.add(resolved);
+        }
+        wholeKey = 1 + trailing.size() == index.getPropertyNames().size();
+
+        // Resolve the seek keys at runtime (parameters change per execution). A single equality value
+        // yields one key; an IN-list (issue #5306) yields one key per list element, with duplicates
+        // removed and result RIDs de-duplicated to honor set-membership semantics.
+        seekKeys = new ArrayList<>();
+        if (propertyValue instanceof InListValues inList) {
+          seen = newSeen();
+          for (final Expression element : inList.getValues()) {
+            final Object resolved = resolveValue(element);
+            if (inList.isScalar(element) || resolved == null)
+              addSeekKey(resolved, trailing);
+            else if (inList.isWholeList(element))
+              // The whole right side, x IN $ids: a list, or the refusal the scan gives a value that is not one (issue #10541). It used
+              // to be taken for one key, which answered no rows where the scan refuses
+              for (final Object v : InExpression.listOperand(resolved))
+                addSeekKey(v, trailing);
+            else
+              // One item of a list literal, x IN [$a, $b]: one key, whatever it resolves to (issue #10541). A list or a map is a key no
+              // property holds, and the index answers it with no row, as the comparison of the scan does
+              addSeekKey(resolved, trailing);
+          }
+        } else {
+          addSeekKey(resolveValue(propertyValue), trailing);
+        }
+
+        // A null parameter cut the key short of the index. A hash index answers an exact key only, and a null never equals a value
+        // (issue #9236), so there is nothing to read
+        if (seekKeys.isEmpty() || (!wholeKey && !index.supportsOrderedIterations()))
+          finished = true;
+        else if (seen == null && statementWritesKey && !wholeKey)
+          seen = newSeen();
+      }
+
+      private RidHashSet newSeen() {
+        seenHeapLimit = OperationHeapLimit.of(context, "record addresses", "NodeIndexSeek");
+        return new RidHashSet();
+      }
+
+      private void releaseSeen() {
+        seen = null;
+        if (seenHeapLimit != null) {
+          seenHeapLimit.release();
+          seenHeapLimit = null;
+        }
+      }
+
+      private void addSeekKey(final Object leadingValue, final List<Object> trailing) {
+        if (leadingValue == null)
+          return;
+
+        final Object[] key = new Object[1 + trailing.size()];
+        key[0] = leadingValue;
+        for (int i = 0; i < trailing.size(); i++)
+          key[1 + i] = trailing.get(i);
+        seekKeys.add(key);
+      }
+
+      private Object resolveValue(final Object value) {
+        if (value instanceof ParameterExpression) {
+          final String paramName = ((ParameterExpression) value).getParameterName();
+          if (context.getInputParameters() != null)
+            return context.getInputParameters().get(paramName);
+          return null;
+        }
+        if (value instanceof LiteralExpression)
+          return ((LiteralExpression) value).getValue();
+        return value;
+      }
+
+      private void fetchMore(final int n) {
+        buffer.clear();
+        bufferIndex = 0;
+
+        if (!initialized) {
+          initialize();
+          if (finished)
+            return;
+        }
+
+        while (buffer.size() < n) {
+          guard.check();
+          // Advance to the next seek value when the current cursor is exhausted.
+          if (cursor == null || !cursor.hasNext()) {
+            if (cursor != null) {
+              // release the drained cursor before opening the next one: a compacted-series cursor holds its file's
+              // retire guard, and an IN list opens one cursor per value (#5635)
+              cursor.close();
+              cursor = null;
+            }
+            if (seekIndex >= seekKeys.size()) {
+              finished = true;
+              releaseSeen();
+              return;
+            }
+            if (wholeKey && seekIndex == 0) {
+              // every key of the seek is read with its records against ONE committed state, so a commit that deletes and
+              // re-creates a key cannot make it vanish or appear twice, nor serve a slot it freed for two keys (#9397). The records of
+              // up to ConsistentKeyLookup.MAX_ENTRIES entries are loaded up front, which a LIMIT may not need: the price of one state
+              cursor = ConsistentKeyLookup.lookupCursor(context.getDatabase(), index, seekKeys);
+              if (cursor != null) {
+                seekIndex = seekKeys.size();
+                continue;
+              }
+            }
+            final Object[] key = seekKeys.get(seekIndex++);
+            // A key covering every index property identifies at most one entry per RID; a shorter one
+            // matches a contiguous range of the ordered index, which only the range cursor can walk.
+            cursor = wholeKey ? index.get(key) : index.range(true, key, true, key, true);
+            continue;
+          }
+
+          final Identifiable identifiable = cursor.next();
+
+          // Skip already-emitted vertices when seeking multiple IN-list values (set semantics).
+          if (seen != null) {
+            if (!seen.add(identifiable.getIdentity()))
+              continue;
+            seenHeapLimit.charge(RidHashSet.BYTES_PER_ENTRY);
+          }
+
+          // Reject a record of another type in the hierarchy without loading it: the bucket the RID names
+          // already says which type it belongs to (issue #7021).
+          if (inheritedIndex && !Labels.carriesLabel(context.getDatabase().getSchema(), identifiable, label))
+            continue;
+
+          // The vertex of the entry, its content NOT loaded yet (SPORK retrieval speed, item S5): what the statement reads
+          // of it - a property of the RETURN, the pushed-down filter below, the adjacency of an expansion - loads it on
+          // first use, so a seek whose rows are counted, identified or type-checked never copies a record. A vertex the
+          // consistent lookup already loaded is answered as it is. What the load did besides copying the content is
+          // still done here, see mayHandOutUnloaded()
+          final Vertex vertex = identifiable.asVertex(!mayHandOutUnloaded(identifiable.getIdentity().getBucketId()));
+
+          // Create result with vertex bound to variable
+          final ResultInternal result = new ResultInternal();
+          result.setProperty(variable, vertex);
+
+          // Apply the pushed-down anchor predicates
+          if (whereFilter != null && !whereFilter.evaluate(result, context))
+            continue;
+
+          buffer.add(result);
+        }
+      }
+
+      /**
+       * Whether the vertex of an entry in {@code bucketId} may be handed out with its content unloaded. A load does more than
+       * copy the content, and what it does that the statement can observe is kept: the READ_RECORD permission on the bucket is
+       * asked here (a user that may not read the type learns nothing of its records, not their count, not their RIDs), and
+       * a type or database with a read listener or trigger keeps the eager load, so the listener sees (and may veto or
+       * replace) every vertex the seek hands out, as before. The answer is cached for the last bucket: one int compare per
+       * row on a seek that stays in one bucket, and the two volatile reads of the listener counts.
+       */
+      private boolean mayHandOutUnloaded(final int bucketId) {
+        final DatabaseInternal database = context.getDatabase();
+        if (!(database.getEvents() instanceof RecordEventsRegistry events) || events.hasBeforeReadListenersInDatabase()
+            || events.hasAfterReadListeners())
+          return false;
+        if (bucketId == unloadedBucketId)
+          return true;
+        final Schema schema = database.getSchema();
+        if (!(schema.getTypeByBucketId(bucketId) instanceof LocalDocumentType type) || type.hasAfterReadListeners())
+          return false;
+        // A DANGLING ENTRY (ITS BUCKET IS GONE) IS LEFT TO THE LOAD, WHICH REPORTS IT AS IT ALWAYS DID (#4501)
+        final Bucket bucket = schema.getBucketByIdIfExists(bucketId);
+        if (bucket == null)
+          return false;
+        // THROWS SecurityException AS THE LOAD WOULD HAVE
+        database.checkPermissionsOnFile(bucket.getFileId(), SecurityDatabaseUser.ACCESS.READ_RECORD);
+        unloadedBucketId = bucketId;
+        return true;
+      }
+
+      @Override
+      public void close() {
+        // #5635: an index cursor DOES need explicit closing - a compacted-series cursor registers with its file, so a
+        // scan abandoned on a LIMIT would keep a retired file alive until the next database restart.
+        if (cursor != null) {
+          cursor.close();
+          cursor = null;
+        }
+        releaseSeen();
+      }
+    };
+  }
+
+  @Override
+  public String getOperatorType() {
+    return "NodeIndexSeek";
+  }
+
+  @Override
+  public String explain(final int depth) {
+    final StringBuilder sb = new StringBuilder();
+    final String indent = getIndent(depth);
+
+    sb.append(indent).append("+ NodeIndexSeek");
+    sb.append("(").append(variable).append(":").append(label).append(")");
+    sb.append(" [index=").append(indexName);
+    // Show every key column the seek resolves, so a prefix seek on a composite index is recognizable
+    for (int i = 0; i < keyValues.size(); i++)
+      sb.append(", ").append(i < indexProperties.size() ? indexProperties.get(i) : propertyName)
+          .append("=").append(keyValues.get(i) instanceof Expression expression ? expression.getText() : keyValues.get(i));
+    if (whereFilter != null)
+      sb.append(", filter: ").append(whereFilter.getText());
+    sb.append(", cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
+    sb.append(", rows=").append(estimatedCardinality);
+    sb.append("]\n");
+
+    return sb.toString();
+  }
+
+  public String getVariable() {
+    return variable;
+  }
+
+  public String getLabel() {
+    return label;
+  }
+
+  public String getPropertyName() {
+    return propertyName;
+  }
+
+  public List<String> getIndexProperties() {
+    return indexProperties;
+  }
+
+  public Object getPropertyValue() {
+    return propertyValue;
+  }
+
+  public String getIndexName() {
+    return indexName;
+  }
+}

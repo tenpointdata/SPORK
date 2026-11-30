@@ -1,0 +1,1235 @@
+/*
+ * Copyright 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.index.fulltext;
+
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.RID;
+import com.arcadedb.index.Index;
+import com.arcadedb.index.fulltext.analysis.PartialMatchAnalyzer;
+import com.arcadedb.index.fulltext.analysis.ReverseAnalyzer;
+import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.IndexCursorEntry;
+import com.arcadedb.index.TempIndexCursor;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.RIDFilter;
+import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.schema.FullTextIndexMetadata;
+import com.arcadedb.serializer.BinaryComparator;
+import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.TimeBoundRegex;
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.reverse.ReverseStringFilter;
+import org.apache.lucene.index.Term;
+import org.apache.lucene.queryparser.classic.MultiFieldQueryParser;
+import org.apache.lucene.queryparser.classic.ParseException;
+import org.apache.lucene.queryparser.classic.QueryParser;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.BoostQuery;
+import org.apache.lucene.search.FuzzyQuery;
+import org.apache.lucene.search.MultiPhraseQuery;
+import org.apache.lucene.search.PhraseQuery;
+import org.apache.lucene.search.PrefixQuery;
+import org.apache.lucene.search.Query;
+import org.apache.lucene.search.RegexpQuery;
+import org.apache.lucene.search.SynonymQuery;
+import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.search.WildcardQuery;
+import org.apache.lucene.util.automaton.Automaton;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Level;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
+
+/**
+ * Executes Lucene queries against an LSMTreeFullTextIndex.
+ * Translates parsed Lucene Query objects into LSM-Tree lookups.
+ * <p>
+ * Supports advanced query syntax including:
+ * <ul>
+ *   <li>Boolean operators: AND (+), OR, NOT (-)</li>
+ *   <li>Phrase queries: "java programming"</li>
+ *   <li>Wildcards: java* (suffix), *java (prefix if enabled)</li>
+ *   <li>Field-specific search: field:value</li>
+ * </ul>
+ * <p>
+ * NOT thread-safe: an instance carries per-query mutable state (the collected scoring tokens, the current caret boost, and the
+ * exclusion/tokens-only flags) for the duration of one search. Create a new instance per search and do not share it across
+ * threads. {@code resetState()} runs at each public entry point as a defensive guard against accidental sequential reuse on the
+ * same thread; it does NOT make the instance safe for concurrent reuse. (The Lucene QueryParser is likewise rebuilt per call.)
+ *
+ * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
+ */
+public class FullTextQueryExecutor {
+  /**
+   * The Lucene {@link QueryParser} default field, i.e. the field a query term targets when it is not field-qualified. Internally
+   * it means "unqualified": such a term is matched against the unprefixed posting (the only field of a single-property index, or
+   * the field-agnostic entry of a multi-property index) and receives no per-field boost.
+   * <p>
+   * It is a deliberately non-identifier sentinel (not a plausible property name) so it cannot collide with a real field. Whether a
+   * parsed query field is unqualified is decided by {@link #isUnqualified(String)}, which is index-aware and so also handles a
+   * single-property index whose sole property happens to equal a user's field qualifier - the former {@code "content"} sentinel
+   * silently mis-scored a {@code content:term} clause on a multi-property index that owned a real {@code content} field.
+   */
+  static final String DEFAULT_FIELD = "__arcadedb_default_field__";
+
+  /**
+   * Safety cap on the number of distinct scoring tokens a single query may accumulate. Wildcard / prefix / fuzzy clauses expand
+   * to one scoring token per matched term, and each token costs one posting-list scan in the BM25 re-rank pass; an extreme
+   * expansion (e.g. {@code a*} on a huge vocabulary) could otherwise make a single query arbitrarily expensive. Beyond the cap,
+   * matching still proceeds (the result set stays correct) but additional terms no longer contribute to the BM25 score.
+   */
+  static final int MAX_EXPANDED_SCORING_TERMS = 4096;
+
+  /**
+   * Result-universe size above which a pure-negative query (only MUST_NOT clauses, which must materialize the whole index to form
+   * the complement) logs a throttled WARNING so operators notice the O(index) cost.
+   */
+  static final int PURE_NEGATIVE_WARN_THRESHOLD = 100_000;
+
+  /**
+   * Least number of postings a term walk reads past a rejected term before it gives up walking and seeks to the next term that
+   * may match. A seek opens a new cursor, which probes every mutable page of the LSM-Tree and every compacted series, so the
+   * actual threshold grows with the number of pages ({@link #SEEK_COST_PER_PAGE} postings each): on an index with many
+   * uncompacted pages reading on is cheaper than reopening.
+   */
+  static final int SEEK_AFTER_SKIPPED_POSTINGS = 32;
+  /** Postings a walk would rather read than pay for one more page probe of a seek: about one binary search of a page. */
+  static final int SEEK_COST_PER_PAGE          = 16;
+
+  /** {@link TermDecider} answer: the key matches. Compared by identity. */
+  private static final String ACCEPT   = new String("accept");
+  /** {@link TermDecider} answer: no key from this one on can match. Compared by identity. */
+  private static final String STOP     = new String("stop");
+  /** {@link TermDecider} answer: the key does not match, go on with the next key. Compared by identity. */
+  private static final String NEXT_KEY = new String("next");
+
+  private final LSMTreeFullTextIndex   index;
+  private final Analyzer               analyzer;
+  private final FullTextIndexMetadata  metadata;
+  // Stops the posting walks and the score accumulation of a statement that was terminated or ran past its deadline (issue
+  // #9894): all of a search's work happens before its first row, so no check of the executor between rows can reach it.
+  private final WorkGuard              guard;
+  private       int                    guardTicks;
+  // Cached once: the indexed property names don't change during a query, but isUnqualified() is consulted per matched term.
+  private final List<String>           propertyNames;
+  /**
+   * The fields an unqualified clause is restricted to, or null to search it across every indexed property (issue #9910).
+   */
+  private final String[]               restrictedFields;
+  /** Decides the matches on their RIDs before they are scored, or null to keep every match (issue #9909). */
+  private final RIDFilter              ridFilter;
+
+  // BM25 scoring (issue #4687): the positive scoring tokens collected during matching, mapped to their field boost. Populated
+  // only when the index uses BM25 similarity and only for positive clauses (never for MUST_NOT exclusion). A new executor is
+  // created per search, so these instance fields are not shared across queries.
+  private final Map<String, Float> scoringTokens       = new HashMap<>();
+  // Document frequency of each scoring token within this bucket, counted during the same posting walk that collects the
+  // matches. A type-wide search sums these across buckets instead of re-scanning every posting list to derive df.
+  private final Map<String, Long>  documentFrequencies = new HashMap<>();
+  private       boolean            collectingExclusion = false;
+  // When true, matching runs only to capture the scoring tokens (used by EXPLAIN/PROFILE): per-document score accumulation is
+  // skipped so no document set is materialized. Token discovery for wildcard/prefix/fuzzy still scans the index as needed.
+  private       boolean            tokensOnly          = false;
+  // The compounded caret boost (e.g. `title:java^3`) of the BoostQuery currently being descended, multiplied into recorded
+  // scoring tokens. Lucene's QueryParser already parses `^` into a BoostQuery; this is where that boost takes effect for BM25.
+  private       float              currentBoost        = 1.0f;
+
+  // Throttle for the scoring-token-cap WARNING. A new executor is created per query, so a per-query flag would still log on every
+  // execution of a repeated huge wildcard; this static throttle bounds it to once per window across the JVM (matching the 60s
+  // saturation-warning pattern used by the engine's thread pools). It is JVM-wide / shared across all indexes: a pathological
+  // wildcard on one index can suppress the warning for another for the window - an acceptable trade-off for a diagnostic log.
+  private static final long       EXPANSION_WARN_THROTTLE_MS = 60_000L;
+  private static final AtomicLong lastExpansionWarnMs        = new AtomicLong(0L);
+  // Same 60s throttle for the pure-negative full-index-scan WARNING (also JVM-wide / shared across indexes).
+  private static final AtomicLong lastPureNegativeWarnMs     = new AtomicLong(0L);
+
+  /**
+   * Bucket-local documents that satisfy a parsed query, plus the positive terms that contribute to BM25 scoring. The match set
+   * preserves all Lucene boolean/phrase/wildcard semantics; {@link FullTextSearch} combines these bucket-local matches and
+   * re-scores them with type-wide corpus statistics.
+   */
+  record BM25QueryMatch(Set<RID> candidates, Map<String, Float> scoringTokens, Map<String, Long> documentFrequencies) {
+  }
+
+  /**
+   * Creates a new FullTextQueryExecutor for the given index.
+   *
+   * @param index the full-text index to search
+   */
+  public FullTextQueryExecutor(final LSMTreeFullTextIndex index) {
+    this(index, WorkGuard.forCommandDeadline(null));
+  }
+
+  /**
+   * Creates a new FullTextQueryExecutor for the given index, whose posting walks abort through {@code guard}.
+   *
+   * @param index the full-text index to search
+   * @param guard checked periodically while the postings are walked and the matches combined
+   */
+  public FullTextQueryExecutor(final LSMTreeFullTextIndex index, final WorkGuard guard) {
+    this(index, guard, null, null);
+  }
+
+  /**
+   * @param restrictedFields the indexed properties an unqualified clause is searched in, each clause becoming an OR of the
+   *                         same clause qualified with each of them, or null to search it across every indexed property.
+   *                         An explicitly qualified clause keeps its own field (issue #9910)
+   * @param ridFilter        decides the matches on their RIDs before they are scored or limited, or null (issue #9909)
+   */
+  public FullTextQueryExecutor(final LSMTreeFullTextIndex index, final WorkGuard guard, final List<String> restrictedFields,
+      final RIDFilter ridFilter) {
+    this.index = index;
+    this.guard = guard;
+    this.analyzer = index.getQueryParserAnalyzer();
+    this.metadata = index.getFullTextMetadata();
+    this.propertyNames = index.getPropertyNames();
+    this.restrictedFields = restrictedFields != null ? restrictedFields.toArray(new String[0]) : null;
+    this.ridFilter = ridFilter;
+  }
+
+  /**
+   * Creates a new QueryParser configured for this index.
+   * QueryParser is not thread-safe, so we create a new instance per search.
+   *
+   * @return a configured QueryParser
+   */
+  private QueryParser createQueryParser() {
+    // Restricted to some fields, an unqualified clause is expanded by Lucene's own parser into the OR of that clause over
+    // each of them - a term, a phrase, a prefix, a wildcard and a fuzzy term alike - which the collectors below then look up
+    // under the field-qualified keys the index stores for a multi-property index (issue #9910)
+    final QueryParser parser = restrictedFields != null ?
+        new MultiFieldQueryParser(restrictedFields, analyzer) :
+        new QueryParser(DEFAULT_FIELD, analyzer);
+    if (metadata != null) {
+      // A suffix analyzer turns a leading wildcard into a range scan: it is what such an index is for
+      parser.setAllowLeadingWildcard(metadata.isAllowLeadingWildcard() || index.hasReversedTokens());
+      if ("AND".equalsIgnoreCase(metadata.getDefaultOperator())) {
+        parser.setDefaultOperator(QueryParser.Operator.AND);
+      }
+    }
+    // A fragment a partial-match analyzer splits into several tokens (an n-gram fragment longer than the largest gram) matches
+    // only where all of them do: a phrase, which the collectors below answer as a conjunction
+    // (one word at a time, which the phrase generation needs: the parser refuses it on a whole clause)
+    if (index.isPartialMatch()) {
+      parser.setSplitOnWhitespace(true);
+      parser.setAutoGeneratePhraseQueries(true);
+    }
+    return parser;
+  }
+
+  /**
+   * Searches the index using Lucene query syntax.
+   *
+   * @param queryString the query string in Lucene syntax
+   * @param limit       maximum number of results to return (-1 for unlimited)
+   * @return cursor with matching documents, sorted by score descending
+   */
+  public IndexCursor search(final String queryString, final int limit) {
+    guard.check();
+    resetState();
+    return executeQuery(parseQuery(queryString), limit);
+  }
+
+  /**
+   * Resets the per-query matching state. An executor is meant to be used for a single search, but resetting at each public entry
+   * point guarantees no state leaks between calls even if one is reused.
+   */
+  private void resetState() {
+    scoringTokens.clear();
+    documentFrequencies.clear();
+    collectingExclusion = false;
+    tokensOnly = false;
+    currentBoost = 1.0f;
+  }
+
+  /**
+   * Runs only the query's matching logic (no scoring) to collect the scoring tokens, then returns the index's query-level BM25
+   * scoring explanation (similarity, k1/b, N, avgdl, and per-term df/idf/boost). Surfaced by {@code EXPLAIN}/{@code PROFILE}.
+   *
+   * @param queryString the query string in Lucene syntax
+   */
+  public JSONObject explainScoring(final String queryString) {
+    return index.explainScoring(collectScoringTokens(queryString));
+  }
+
+  /**
+   * Parses a query and discovers its positive scoring terms without materializing matching documents. Package-private so the
+   * type-wide coordinator can union wildcard/fuzzy expansions from every bucket before computing global document frequencies.
+   */
+  Map<String, Float> collectScoringTokens(final String queryString) {
+    resetState();
+    final Query query = parseQuery(queryString);
+    tokensOnly = true;
+    try {
+      // The score map stays empty in tokens-only mode; we only need the captured scoringTokens.
+      collectMatches(query, new HashMap<>(), new HashSet<>());
+    } finally {
+      tokensOnly = false;
+    }
+    return Map.copyOf(scoringTokens);
+  }
+
+  /**
+   * Returns the bucket-local candidate set without applying bucket-local BM25 statistics. Used by type-wide search so matching
+   * remains bucket-local while scoring uses one comparable corpus scope across every bucket.
+   */
+  BM25QueryMatch collectBM25Matches(final String queryString) {
+    if (!index.isBM25())
+      throw new IllegalStateException("BM25 matching requires a BM25 full-text index");
+
+    guard.check();
+    resetState();
+    final Map<RID, AtomicInteger> matches = collectQueryMatches(parseQuery(queryString));
+    return new BM25QueryMatch(Set.copyOf(matches.keySet()), Map.copyOf(scoringTokens), Map.copyOf(documentFrequencies));
+  }
+
+  /**
+   * The terms of a query the top-k scorer ({@link FullTextTopK}) can answer, sorted by stored key, or null when the query needs
+   * the general path. Eligible: term clauses, possibly boosted, combined with {@code SHOULD} (any of them) and {@code MUST}
+   * (all of them), where a nested group of {@code SHOULD} terms may stand in for a {@code SHOULD} clause and a nested group of
+   * {@code MUST} terms for a {@code MUST} one. Each term's key and boost are those the general path records for it
+   * ({@link #recordScoringToken}). Phrases, wildcards, fuzzy and regexp terms, exclusions and minimum-should-match are not.
+   */
+  List<FullTextTopK.Term> planTopK(final String queryString) {
+    if (!index.isBM25())
+      return null;
+    resetState();
+    final Map<String, Float> boosts = new TreeMap<>();
+    final Set<String> required = new HashSet<>();
+    final Query query = parseQuery(queryString);
+    if (!planClause(query, query instanceof BooleanQuery bq && hasRequiredClause(bq) ? BooleanClause.Occur.MUST :
+        BooleanClause.Occur.SHOULD, 1.0f, boosts, required, true))
+      return null;
+    if (boosts.isEmpty() || boosts.size() > FullTextTopK.MAX_TERMS)
+      return null;
+    final List<FullTextTopK.Term> terms = new ArrayList<>(boosts.size());
+    for (final Map.Entry<String, Float> term : boosts.entrySet())
+      terms.add(new FullTextTopK.Term(term.getKey(), term.getValue(), required.contains(term.getKey())));
+    return terms;
+  }
+
+  private static boolean hasRequiredClause(final BooleanQuery query) {
+    for (final BooleanClause clause : query.clauses())
+      if (clause.occur() == BooleanClause.Occur.MUST)
+        return true;
+    return false;
+  }
+
+  /**
+   * Adds the terms of {@code query} to the plan, as required ones under {@code occur} MUST. Answers false for a shape the top-k
+   * scorer cannot answer. {@code top} is true for the query itself, the only level where SHOULD and MUST clauses may mix.
+   */
+  private boolean planClause(final Query query, final BooleanClause.Occur occur, final float boost, final Map<String, Float> boosts,
+      final Set<String> required, final boolean top) {
+    if (query instanceof final BoostQuery bq)
+      return planClause(bq.getQuery(), occur, boost * bq.getBoost(), boosts, required, top);
+
+    if (query instanceof final TermQuery tq) {
+      final String field = tq.getTerm().field();
+      final String key = buildSearchKey(field, tq.getTerm().text());
+      boosts.merge(key, boostFor(field) * boost, Math::max);
+      if (occur == BooleanClause.Occur.MUST)
+        required.add(key);
+      return true;
+    }
+
+    if (query instanceof final BooleanQuery bq) {
+      if (bq.getMinimumNumberShouldMatch() > 0 || bq.clauses().isEmpty())
+        return false;
+      final boolean anyRequired = hasRequiredClause(bq);
+      for (final BooleanClause clause : bq.clauses()) {
+        final BooleanClause.Occur clauseOccur = clause.occur();
+        if (clauseOccur != BooleanClause.Occur.MUST && clauseOccur != BooleanClause.Occur.SHOULD)
+          return false;
+        if (top) {
+          // The query itself: each clause keeps its own occurrence
+          if (!planClause(clause.query(), clauseOccur, boost, boosts, required, false))
+            return false;
+        } else {
+          // A nested group stands for its parent clause only when it means the same: all-optional under SHOULD, all-required
+          // under MUST. A single clause means its parent either way
+          final boolean sameMeaning = bq.clauses().size() == 1 || (occur == BooleanClause.Occur.MUST ?
+              clauseOccur == BooleanClause.Occur.MUST :
+              !anyRequired);
+          if (!sameMeaning || !planClause(clause.query(), occur, boost, boosts, required, false))
+            return false;
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  private Query parseQuery(final String queryString) {
+    try {
+      // QueryParser is not thread-safe, so create one per invocation.
+      return createQueryParser().parse(queryString);
+    } catch (final ParseException e) {
+      throw new FullTextQueryParseException("Invalid search query: " + queryString, e);
+    }
+  }
+
+  private IndexCursor executeQuery(final Query query, int limit) {
+    final Map<RID, AtomicInteger> scoreMap = collectQueryMatches(query);
+    if (ridFilter != null) {
+      // Before the scoring and the limit: the best matches are the best of those the filter keeps. The scores do not change,
+      // the document frequencies were counted on the postings
+      final int bucketId = index.getAssociatedBucketId();
+      // A predicate on the records is decided through an index listing no longer than the matches (issue #11069)
+      ridFilter.listBucket(bucketId, scoreMap.size());
+      scoreMap.keySet().removeIf(rid -> !ridFilter.accepts(rid));
+      if (!ridFilter.decidesBucket(bucketId))
+        // the predicate is left to the records once loaded: the best matches kept here could all fail it
+        limit = -1;
+    }
+
+    // BM25 path: collectMatches above determined WHICH documents match (boolean/phrase/wildcard semantics). Re-rank that
+    // candidate set with BM25 using the scoring tokens captured during matching.
+    // The result entries carry EMPTY keys (here and in the CLASSIC branch below): a SEARCH_INDEX query is a multi-token Lucene
+    // query, not a single index key, so there is no meaningful single key tuple to attach (unlike the direct index.get() path,
+    // whose single query keys flow through). The SQL SEARCH_INDEX function reads only RID + $score from these entries, never
+    // getKeys(); a direct executor.search() caller should likewise not rely on getKeys() for this path.
+    if (index.isBM25())
+      return index.scoreCandidatesBM25(scoreMap.keySet(), scoringTokens, new Object[] {}, limit, guard);
+
+    final ArrayList<IndexCursorEntry> list = new ArrayList<>(scoreMap.size());
+
+    for (final Map.Entry<RID, AtomicInteger> entry : scoreMap.entrySet()) {
+      tick();
+      list.add(new IndexCursorEntry(new Object[] {}, entry.getKey(), entry.getValue().get()));
+    }
+
+    // Sort by score descending, then by RID for deterministic ordering
+    list.sort((o1, o2) -> {
+      final int scoreCompare = Integer.compare(o2.score, o1.score);
+      if (scoreCompare != 0)
+        return scoreCompare;
+      return o1.record.getIdentity().compareTo(o2.record.getIdentity());
+    });
+
+    if (limit > 0 && list.size() > limit) {
+      return new TempIndexCursor(list.subList(0, limit));
+    }
+    return new TempIndexCursor(list);
+  }
+
+  private Map<RID, AtomicInteger> collectQueryMatches(final Query query) {
+    final Map<RID, AtomicInteger> scoreMap = new HashMap<>();
+    final Set<RID> excluded = new HashSet<>();
+
+    collectMatches(query, scoreMap, excluded);
+
+    // Remove excluded RIDs
+    for (final RID rid : excluded) {
+      scoreMap.remove(rid);
+    }
+    return scoreMap;
+  }
+
+  private void collectMatches(final Query query, final Map<RID, AtomicInteger> scoreMap,
+      final Set<RID> excluded) {
+
+    if (query instanceof final BooleanQuery bq) {
+      if (tokensOnly) {
+        // Only the positive clauses contribute scoring tokens; recurse to capture them and skip all set intersection/merge work.
+        for (final BooleanClause clause : bq.clauses())
+          if (clause.occur() != BooleanClause.Occur.MUST_NOT)
+            collectMatches(clause.query(), scoreMap, excluded);
+        return;
+      }
+
+      // First pass: collect MUST_NOT terms and track whether any exist
+      boolean hasMustNotClauses = false;
+      for (final BooleanClause clause : bq.clauses()) {
+        if (clause.occur() == BooleanClause.Occur.MUST_NOT) {
+          hasMustNotClauses = true;
+          collectTermsForExclusion(clause.query(), excluded);
+        }
+      }
+
+      // Second pass: process MUST and SHOULD terms
+      Map<RID, AtomicInteger> mustResults = null;
+      final Map<RID, AtomicInteger> shouldResults = new HashMap<>();
+
+      for (final BooleanClause clause : bq.clauses()) {
+        if (clause.occur() == BooleanClause.Occur.MUST) {
+          final Map<RID, AtomicInteger> termResults = new HashMap<>();
+          collectMatches(clause.query(), termResults, excluded);
+
+          if (mustResults == null) {
+            mustResults = termResults;
+          } else {
+            // Intersection: keep only RIDs that appear in both
+            mustResults.keySet().retainAll(termResults.keySet());
+            // Add scores
+            for (final RID rid : mustResults.keySet()) {
+              tick();
+              if (termResults.containsKey(rid)) {
+                mustResults.get(rid).addAndGet(termResults.get(rid).get());
+              }
+            }
+          }
+        } else if (clause.occur() == BooleanClause.Occur.SHOULD) {
+          collectMatches(clause.query(), shouldResults, excluded);
+        }
+      }
+
+      if (mustResults != null) {
+        // MUST clauses exist: only include documents that satisfy all MUST clauses
+        // SHOULD clauses add bonus score to documents that already match MUST
+        for (final Map.Entry<RID, AtomicInteger> entry : mustResults.entrySet()) {
+          tick();
+          final RID rid = entry.getKey();
+          int totalScore = entry.getValue().get();
+          // Add bonus from SHOULD matches if present
+          if (shouldResults.containsKey(rid)) {
+            totalScore += shouldResults.get(rid).get();
+          }
+          scoreMap.computeIfAbsent(rid, k -> new AtomicInteger(0)).addAndGet(totalScore);
+        }
+      } else if (!shouldResults.isEmpty()) {
+        // No MUST clauses: SHOULD results are returned (standard OR behavior)
+        for (final Map.Entry<RID, AtomicInteger> entry : shouldResults.entrySet()) {
+          tick();
+          scoreMap.computeIfAbsent(entry.getKey(), k -> new AtomicInteger(0))
+              .addAndGet(entry.getValue().get());
+        }
+      } else if (hasMustNotClauses) {
+        // Pure negative query (only MUST_NOT, no positive clauses): seed with every indexed
+        // record so executeQuery() can subtract the excluded set to form the complement.
+        collectAllIndexedRids(scoreMap);
+      }
+
+    } else if (query instanceof BoostQuery bq) {
+      // Caret boost, e.g. `title:java^3`. Compound nested boosts and descend into the wrapped query.
+      final float saved = currentBoost;
+      currentBoost *= bq.getBoost();
+      try {
+        collectMatches(bq.getQuery(), scoreMap, excluded);
+      } finally {
+        currentBoost = saved;
+      }
+    } else if (query instanceof final TermQuery tq) {
+      collectTermMatches(tq, scoreMap);
+    } else if (query instanceof final PhraseQuery pq) {
+      collectPhraseMatches(pq, scoreMap);
+    } else if (query instanceof final SynonymQuery sq) {
+      collectSynonymMatches(sq, scoreMap);
+    } else if (query instanceof final MultiPhraseQuery mpq) {
+      collectMultiPhraseMatches(mpq, scoreMap);
+    } else if (query instanceof final PrefixQuery pq) {
+      collectPrefixMatches(pq, scoreMap);
+    } else if (query instanceof final WildcardQuery wq) {
+      collectWildcardMatches(wq, scoreMap);
+    } else if (query instanceof final FuzzyQuery fq) {
+      collectFuzzyMatches(fq, scoreMap);
+    } else if (query instanceof final RegexpQuery rq) {
+      collectRegexpMatches(rq, scoreMap);
+    }
+    // Other Lucene query types (e.g., TermRangeQuery) are intentionally ignored.
+  }
+
+  private void collectTermsForExclusion(final Query query, final Set<RID> excluded) {
+    if (query instanceof final BooleanQuery bq) {
+      for (final BooleanClause clause : bq.clauses()) {
+        // A nested MUST_NOT inside an exclusion context is a double negation (e.g. NOT (A AND NOT B) - B should NOT be excluded).
+        // Skip such clauses so their terms are not wrongly added to the exclusion set. (Fully representing the positive
+        // contribution of a double-negated term would require general boolean evaluation; this at least avoids excluding it.)
+        if (clause.occur() == BooleanClause.Occur.MUST_NOT)
+          continue;
+        collectTermsForExclusion(clause.query(), excluded);
+      }
+      return;
+    }
+    // Delegate every other leaf query type to collectMatches so any positive collector
+    // automatically has matching exclusion support; the empty excluded set isolates this scratch
+    // collection from the caller's accumulator. Tokens matched here are negative (MUST_NOT) and must
+    // not contribute to BM25 scoring, so suppress token capture for the duration of the scan.
+    final boolean previous = collectingExclusion;
+    collectingExclusion = true;
+    try {
+      final Map<RID, AtomicInteger> tempMap = new HashMap<>();
+      collectMatches(query, tempMap, new HashSet<>());
+      excluded.addAll(tempMap.keySet());
+    } finally {
+      collectingExclusion = previous;
+    }
+  }
+
+  /**
+   * Records a positive scoring token (in its stored-key form) and its field boost for the later BM25 re-ranking pass. No-op when
+   * the index is not BM25 or while collecting MUST_NOT exclusion terms. When a token is seen more than once the highest boost
+   * wins.
+   */
+  private void recordScoringToken(final String storedKey, final float boost) {
+    if (collectingExclusion || !index.isBM25())
+      return;
+    // Single get(): the cap drops only genuinely new tokens once the limit is reached (a pathological wildcard/fuzzy expansion
+    // would otherwise add one posting-list scan per matched term to the re-rank pass); an already-seen token may still raise its
+    // boost without growing the map. Matching is unaffected, so the result set stays correct - excess terms just stop scoring.
+    final Float current = scoringTokens.get(storedKey);
+    if (current == null && scoringTokens.size() >= MAX_EXPANDED_SCORING_TERMS) {
+      maybeWarnExpansionCap();
+      return;
+    }
+    // Combine the per-field boost with the caret boost in effect for this part of the query; keep the highest seen.
+    final float combined = boost * currentBoost;
+    if (current == null || combined > current)
+      scoringTokens.put(storedKey, combined);
+  }
+
+  /**
+   * Records how many live documents in this bucket contain {@code storedKey}. A single query can walk the same token more than
+   * once (a repeated term, or overlapping wildcard ranges such as {@code ap*} and {@code app*}); every such walk counts the whole
+   * posting list, so the merge keeps the maximum rather than summing and double-counting.
+   */
+  private void recordDocumentFrequency(final String storedKey, final long frequency) {
+    if (collectingExclusion || !index.isBM25() || frequency < 1)
+      return;
+    documentFrequencies.merge(storedKey, frequency, Math::max);
+  }
+
+  /**
+   * Logs the scoring-token-cap WARNING at most once per {@link #EXPANSION_WARN_THROTTLE_MS} across the JVM (a new executor per
+   * query means a per-query flag would not suppress it for a repeated huge wildcard). The CAS ensures a single winner per window.
+   */
+  private void maybeWarnExpansionCap() {
+    final long now = System.currentTimeMillis();
+    final long last = lastExpansionWarnMs.get();
+    if (now - last >= EXPANSION_WARN_THROTTLE_MS && lastExpansionWarnMs.compareAndSet(last, now))
+      LogManager.instance().log(this, Level.WARNING,
+          "Full-text query expanded to more than %d scoring terms on index '%s'; additional terms are matched but not BM25-scored. "
+              + "Consider a more specific query (narrower wildcard/fuzzy). (throttled, logged at most once per %d s)",
+          MAX_EXPANDED_SCORING_TERMS, index.getName(), EXPANSION_WARN_THROTTLE_MS / 1000);
+  }
+
+  /**
+   * Logs the pure-negative full-index-scan WARNING, throttled like {@link #maybeWarnExpansionCap()}.
+   */
+  private void maybeWarnPureNegativeScan(final int universeSize) {
+    final long now = System.currentTimeMillis();
+    final long last = lastPureNegativeWarnMs.get();
+    if (now - last >= EXPANSION_WARN_THROTTLE_MS && lastPureNegativeWarnMs.compareAndSet(last, now))
+      LogManager.instance().log(this, Level.WARNING,
+          "Pure-negative full-text query on index '%s' materialized %d documents (the whole index) to compute the complement. "
+              + "Add a positive clause to bound the scan. (throttled, logged at most once per %d s)",
+          index.getName(), universeSize, EXPANSION_WARN_THROTTLE_MS / 1000);
+  }
+
+  /**
+   * Returns true when a parsed query field denotes the "unqualified" target rather than a real, field-qualified clause. See
+   * {@link #isUnqualified(List, String)}, which owns the rule for both query paths.
+   */
+  private boolean isUnqualified(final String field) {
+    return isUnqualified(propertyNames, field);
+  }
+
+  /**
+   * The one place the "is this qualifier really a field?" rule lives, consulted by both full-text query paths: this
+   * Lucene-backed executor and the direct {@code get()} lookup in {@link LSMTreeFullTextIndex#parseQueryTerms}.
+   * <p>
+   * A term is unqualified when the parser left it on the {@link #DEFAULT_FIELD} sentinel, or when it is qualified with the
+   * sole property of a single-property index: such an index stores only unprefixed postings (see
+   * {@link LSMTreeFullTextIndex#put}), so {@code field:term} and {@code term} are equivalent there. This is what lets a
+   * non-colliding sentinel be used without breaking single-property {@code content:term} queries. The property is compared
+   * by its BASE name, since {@code obj.hd} is what a query can write for a property the index calls {@code obj.hd by item}.
+   * <p>
+   * Issue #6382 existed because the two paths had encoded this rule separately and drifted: the executor had it and the
+   * direct path did not, so a single-property index answered nothing for any literal containing a colon. Both now call
+   * here, so there is nothing left to drift (issue #6414, item 4).
+   *
+   * @param propertyNames the indexed property names, in index order
+   * @param field         the field a parsed query term is qualified with, or null/empty for none
+   */
+  static boolean isUnqualified(final List<String> propertyNames, final String field) {
+    if (field == null || field.isEmpty() || DEFAULT_FIELD.equals(field))
+      return true;
+    return propertyNames != null && propertyNames.size() == 1 && Index.basePropertyName(propertyNames.getFirst())
+        .equals(field);
+  }
+
+  /**
+   * Returns the BM25 field boost for a query field: the configured per-field boost for an explicit field, or 1.0 for an
+   * unqualified term.
+   */
+  private float boostFor(final String field) {
+    if (!isUnqualified(field) && metadata != null)
+      // A per-field boost is declared under the property name the index carries ({@code keywords by item_boost}), the
+      // same spelling the direct get() path looks up: the qualifier has to be resolved here too or a BY ITEM property's
+      // boost is silently dropped by SEARCH_INDEX while CONTAINSTEXT applies it (issue #7000 review follow-up)
+      return metadata.getFieldBoost(storedField(field));
+    return 1.0f;
+  }
+
+  /**
+   * Seeds the score map with every record reachable through the underlying index. Used as the
+   * candidate universe for pure negative queries so that subtracting the excluded set yields the
+   * correct complement. Runs in O(index entries) where one entry exists per (token, RID) pair, not
+   * per unique document, so a document indexed under N tokens is visited N times and deduplicated
+   * via computeIfAbsent. Each RID is assigned a constant score of 1 because no positive clause
+   * contributed to its presence in the result set.
+   */
+  private void collectAllIndexedRids(final Map<RID, AtomicInteger> scoreMap) {
+    final IndexCursor cursor = index.iterateUnderlying(true, null, true);
+    try {
+      while (cursor.hasNext()) {
+        tick();
+        scoreMap.computeIfAbsent(cursor.next().getIdentity(), k -> new AtomicInteger(1));
+      }
+    } finally {
+      // a compacted-series cursor registers with its file, so an abandoned one keeps a retired file alive for the
+      // lifetime of the database
+      cursor.close();
+    }
+    // A pure-negative query (only MUST_NOT clauses) has no candidate set, so the whole index must be materialized to subtract the
+    // excluded RIDs and form the complement. This is O(index) in time and memory; warn (throttled) when the materialized universe
+    // is large so an operator who wrote e.g. `-the` notices the cost and adds a positive clause to bound it.
+    if (scoreMap.size() >= PURE_NEGATIVE_WARN_THRESHOLD)
+      maybeWarnPureNegativeScan(scoreMap.size());
+  }
+
+  private void collectTermMatches(final TermQuery query, final Map<RID, AtomicInteger> scoreMap) {
+    final String field = query.getTerm().field();
+    final String text = query.getTerm().text();
+
+    // For field-specific queries (e.g., "title:java"), prepend the stored field name (see buildSearchKey)
+    final String searchKey = buildSearchKey(field, text);
+
+    recordScoringToken(searchKey, boostFor(field));
+    if (tokensOnly)
+      return;
+
+    // Raw postings lookup: we only need the matching RIDs here. The BM25 score is computed once, later, by scoreCandidatesBM25;
+    // going through index.get() would run (and then discard) the full scoring pipeline for every term.
+    long df = 0L;
+    try (final IndexCursor cursor = index.getPostings(searchKey)) {
+      while (cursor.hasNext()) {
+        tick();
+        final RID rid = cursor.next().getIdentity();
+        // Deletion markers carry a negative bucket id: they are not live documents and must not inflate the document frequency.
+        if (rid.getBucketId() >= 0)
+          ++df;
+        scoreMap.computeIfAbsent(rid, k -> new AtomicInteger(0)).incrementAndGet();
+      }
+    }
+    recordDocumentFrequency(searchKey, df);
+  }
+
+  private void collectPhraseMatches(final PhraseQuery query, final Map<RID, AtomicInteger> scoreMap) {
+    // For phrase queries, all terms must match in the same document
+    // Note: We can't verify word order without position indexing, so we just require all terms.
+    // Every phrase term is looked up under the SAME key a single-term query would use (buildSearchKey), so a phrase
+    // qualified to a field stays within that field and takes that field's boost; looking the terms up by their bare
+    // text matched the phrase across every indexed property while the single-term form of the same query was correctly
+    // restricted (issue #7000).
+    final Term[] terms = query.getTerms();
+    if (terms.length == 0)
+      return;
+
+    if (tokensOnly) {
+      for (final Term term : terms)
+        recordScoringToken(buildSearchKey(term.field(), term.text()), boostFor(term.field()));
+      return;
+    }
+
+    Map<RID, AtomicInteger> intersection = null;
+
+    for (final Term term : terms) {
+      final String searchKey = buildSearchKey(term.field(), term.text());
+      recordScoringToken(searchKey, boostFor(term.field()));
+      final Map<RID, AtomicInteger> termMatches = new HashMap<>();
+      long df = 0L;
+      try (final IndexCursor cursor = index.getPostings(searchKey)) {
+        while (cursor.hasNext()) {
+          tick();
+          final RID rid = cursor.next().getIdentity();
+          // Deletion markers carry a negative bucket id and must not inflate the document frequency.
+          if (rid.getBucketId() >= 0)
+            ++df;
+          termMatches.put(rid, new AtomicInteger(1));
+        }
+      }
+      recordDocumentFrequency(searchKey, df);
+
+      if (intersection == null) {
+        intersection = termMatches;
+      } else {
+        intersection.keySet().retainAll(termMatches.keySet());
+      }
+    }
+
+    if (intersection != null) {
+      for (final RID rid : intersection.keySet()) {
+        tick();
+        scoreMap.computeIfAbsent(rid, k -> new AtomicInteger(0)).addAndGet(terms.length);
+      }
+    }
+  }
+
+  /**
+   * Several terms at one position (an analyzer that emits a word with its phonetic codes, or with synonyms): any of them.
+   */
+  private void collectSynonymMatches(final SynonymQuery query, final Map<RID, AtomicInteger> scoreMap) {
+    for (final Term term : query.getTerms())
+      collectTermMatches(new TermQuery(term), scoreMap);
+  }
+
+  /**
+   * A phrase with several terms at some positions: every position must match, through any of its terms. Like
+   * {@link #collectPhraseMatches} it cannot check the order without positions.
+   */
+  private void collectMultiPhraseMatches(final MultiPhraseQuery query, final Map<RID, AtomicInteger> scoreMap) {
+    final Term[][] positions = query.getTermArrays();
+    if (positions.length == 0)
+      return;
+
+    Map<RID, AtomicInteger> intersection = null;
+    for (final Term[] alternatives : positions) {
+      final Map<RID, AtomicInteger> positionMatches = new HashMap<>();
+      for (final Term term : alternatives)
+        collectTermMatches(new TermQuery(term), positionMatches);
+      if (tokensOnly)
+        continue;
+      if (intersection == null)
+        intersection = positionMatches;
+      else
+        intersection.keySet().retainAll(positionMatches.keySet());
+    }
+
+    if (intersection != null)
+      for (final RID rid : intersection.keySet()) {
+        tick();
+        scoreMap.computeIfAbsent(rid, k -> new AtomicInteger(0)).addAndGet(positions.length);
+      }
+  }
+
+  private void collectPrefixMatches(final PrefixQuery query, final Map<RID, AtomicInteger> scoreMap) {
+    final String field = query.getPrefix().field();
+    final String prefix = normalizeText(field, query.getPrefix().text());
+    if (prefix.isEmpty())
+      return;
+
+    final String fieldPrefix = fieldPrefix(field);
+    final String searchPrefix = buildSearchKey(field, prefix);
+    walkTerms(searchPrefix, key -> {
+      if (!key.startsWith(searchPrefix))
+        return STOP;
+      final String skip = skipForeignToken(key, fieldPrefix);
+      return skip != null ? skip : ACCEPT;
+    }, scoreMap, boostFor(field));
+  }
+
+  private void collectWildcardMatches(final WildcardQuery query, final Map<RID, AtomicInteger> scoreMap) {
+    final String field = query.getTerm().field();
+    final String pattern = normalizeText(field, query.getTerm().text());
+    if (pattern.isEmpty())
+      return;
+
+    // Compute the literal prefix (everything up to the first wildcard char)
+    final String literalPrefix = extractLiteralPrefix(pattern);
+    final String searchPrefix = buildSearchKey(field, literalPrefix);
+    final String fieldPrefix = fieldPrefix(field);
+    final Pattern regex = wildcardToRegex(pattern);
+    // A sequence of several *'s (translated to .* by wildcardToRegex, same shape as %  in SQL LIKE) reproduces
+    // catastrophic backtracking without needing grouping/alternation/nested quantifiers - issue #5886 follow-up.
+    // One shared deadline for the whole scan, same rationale as collectRegexpMatches.
+    final long deadline = TimeBoundRegex.newDeadline(GlobalConfiguration.COMMAND_REGEX_TIMEOUT.getValueAsLong(index.getDatabase()));
+    final float boost = boostFor(field);
+
+    if (literalPrefix.isEmpty()) {
+      final String literalSuffix = extractLiteralSuffix(pattern);
+      final boolean reversed = index.isIndexingReversedTokens(isUnqualified(field) ? null : storedField(field));
+      if (!literalSuffix.isEmpty() && reversed) {
+        // Suffix search on an index that stores every token reversed: a range scan over the reversed tokens that start with the
+        // reversed literal suffix, each matched (un-reversed) against the whole pattern
+        final String reversedPrefix = fieldPrefix + ReverseAnalyzer.reversedKey(literalSuffix);
+        final int tokenStart = fieldPrefix.length() + 1;
+        walkTerms(reversedPrefix, key -> {
+          if (!key.startsWith(reversedPrefix))
+            return STOP;
+          final String token = ReverseStringFilter.reverse(key.substring(tokenStart));
+          return TimeBoundRegex.matchesUntil(regex, token, deadline) ? ACCEPT : NEXT_KEY;
+        }, scoreMap, boost);
+        return;
+      }
+
+      // The parser accepts a leading wildcard on an index where some field stores reversed tokens: on a field that does not, it is
+      // the walk of every token that allowLeadingWildcard exists to refuse
+      if (!reversed && metadata != null && !metadata.isAllowLeadingWildcard())
+        throw new FullTextQueryParseException("Invalid search query: a leading wildcard ('" + query.getTerm().text() + "') is not "
+            + "allowed on " + (isUnqualified(field) ? "an unqualified clause" : "field '" + field + "'")
+            + ": only a field indexed with the 'reverse' analyzer answers it, or set allowLeadingWildcard", null);
+
+      // Leading wildcard: every token of the field, each matched against the pattern
+      walkTerms(fieldPrefix, key -> {
+        if (!key.startsWith(fieldPrefix))
+          return STOP;
+        final String skip = skipForeignToken(key, fieldPrefix);
+        if (skip != null)
+          return skip;
+        return TimeBoundRegex.matchesUntil(regex, key.substring(fieldPrefix.length()), deadline) ? ACCEPT : NEXT_KEY;
+      }, scoreMap, boost);
+    } else {
+      // Range scan starting at the literal prefix and stop when keys no longer share it
+      walkTerms(searchPrefix, key -> {
+        if (!key.startsWith(searchPrefix))
+          return STOP;
+        final String skip = skipForeignToken(key, fieldPrefix);
+        if (skip != null)
+          return skip;
+        return TimeBoundRegex.matchesUntil(regex, key.substring(fieldPrefix.length()), deadline) ? ACCEPT : NEXT_KEY;
+      }, scoreMap, boost);
+    }
+  }
+
+  private void collectFuzzyMatches(final FuzzyQuery query, final Map<RID, AtomicInteger> scoreMap) {
+    final String field = query.getTerm().field();
+    final String term = normalizeText(field, query.getTerm().text());
+    if (term.isEmpty())
+      return;
+
+    // A Levenshtein automaton walks the sorted terms: a term it rejects tells where the next one it may accept starts, and the
+    // walk seeks there, so a fuzzy term reads the few terms near it instead of every posting of the field
+    final Automaton automaton = AutomatonTermSeeker.fuzzy(term, query.getPrefixLength(), query.getMaxEdits(),
+        query.getTranspositions());
+    final String fieldPrefix = fieldPrefix(field);
+    final int requiredPrefix = term.offsetByCodePoints(0, Math.min(query.getPrefixLength(), term.codePointCount(0, term.length())));
+
+    walkTerms(fieldPrefix + term.substring(0, requiredPrefix), key -> {
+      if (!key.startsWith(fieldPrefix))
+        return STOP;
+      final String skip = skipForeignToken(key, fieldPrefix);
+      if (skip != null)
+        return skip;
+      final String token = key.substring(fieldPrefix.length());
+      if (AutomatonTermSeeker.accepts(automaton, token))
+        return ACCEPT;
+      final String next = AutomatonTermSeeker.nextAfter(automaton, token);
+      return next != null ? fieldPrefix + next : STOP;
+    }, scoreMap, boostFor(field));
+  }
+
+  private void collectRegexpMatches(final RegexpQuery query, final Map<RID, AtomicInteger> scoreMap) {
+    final String field = query.getRegexp().field();
+    final String regexText = normalizeText(field, query.getRegexp().text());
+    if (regexText.isEmpty())
+      return;
+
+    final Pattern regex;
+    try {
+      regex = Pattern.compile(regexText);
+    } catch (final PatternSyntaxException e) {
+      return;
+    }
+
+    final String fieldPrefix = fieldPrefix(field);
+    // A user-supplied regexp query (/pattern/ syntax) is matched against every token of the field, absent a literal
+    // prefix (issue #5886) - one shared deadline for the whole scan, not a fresh one per token, otherwise a crafted index
+    // could still tie the thread up for token count * regexTimeout. Each distinct token is matched once, not once per posting.
+    final long deadline = TimeBoundRegex.newDeadline(GlobalConfiguration.COMMAND_REGEX_TIMEOUT.getValueAsLong(index.getDatabase()));
+
+    walkTerms(fieldPrefix, key -> {
+      if (!key.startsWith(fieldPrefix))
+        return STOP;
+      final String skip = skipForeignToken(key, fieldPrefix);
+      if (skip != null)
+        return skip;
+      return TimeBoundRegex.matchesUntil(regex, key.substring(fieldPrefix.length()), deadline) ? ACCEPT : NEXT_KEY;
+    }, scoreMap, boostFor(field));
+  }
+
+  /**
+   * Walks the sorted keys of the underlying index from {@code startKey} (the first key when null or empty), DISTINCT keys at a
+   * time: {@code decider} is asked once per key, never once per posting, and accumulates the postings of the keys it accepts.
+   * A key it rejects comes with the smallest key that may match next; the walk reads on to it when it is close and otherwise
+   * seeks there ({@link #SEEK_AFTER_SKIPPED_POSTINGS}), so a rejected term with a long posting list, or a long run of
+   * rejected terms, costs one seek instead of a read of every posting in between.
+   */
+  private void walkTerms(final String startKey, final TermDecider decider, final Map<RID, AtomicInteger> scoreMap,
+      final float boost) {
+    final int seekThreshold = Math.max(SEEK_AFTER_SKIPPED_POSTINGS, SEEK_COST_PER_PAGE * index.getSeekCost());
+    IndexCursor cursor = index.iterateUnderlying(true, startKey == null || startKey.isEmpty() ? null : new String[] { startKey }, true);
+    // Per-expanded-key document frequency for this walk, accumulated in a primitive cell (one allocation per distinct key
+    // rather than a boxed Long per posting) and flushed once the range has been consumed.
+    final Map<String, long[]> walkFrequencies = new HashMap<>();
+    String acceptedKey = null;
+    long[] acceptedFrequency = null;
+    // At most one of the two is set: the rest of a rejected key's postings to step over, or the key to skip to
+    String rejectedKey = null;
+    String skipTo = null;
+    int skipped = 0;
+    try {
+      while (cursor.hasNext()) {
+        tick();
+        final RID rid = cursor.next().getIdentity();
+        final Object[] keys = cursor.getKeys();
+        if (keys == null || keys.length == 0 || keys[0] == null)
+          continue;
+        final String key = keys[0].toString();
+
+        if (acceptedKey != null) {
+          if (acceptedKey.equals(key)) {
+            collectPosting(rid, acceptedFrequency, scoreMap);
+            continue;
+          }
+          acceptedKey = null;
+        }
+
+        if (rejectedKey != null) {
+          if (rejectedKey.equals(key)) {
+            if (++skipped >= seekThreshold) {
+              cursor.close();
+              cursor = index.iterateUnderlying(true, new String[] { successor(rejectedKey) }, true);
+              rejectedKey = null;
+              skipped = 0;
+            }
+            continue;
+          }
+          rejectedKey = null;
+          skipped = 0;
+        } else if (skipTo != null) {
+          if (BinaryComparator.compareStrings(key, skipTo) < 0) {
+            if (++skipped >= seekThreshold) {
+              cursor.close();
+              cursor = index.iterateUnderlying(true, new String[] { skipTo }, true);
+              skipTo = null;
+              skipped = 0;
+            }
+            continue;
+          }
+          skipTo = null;
+          skipped = 0;
+        }
+
+        final String decision = decider.decide(key);
+        if (decision == STOP)
+          break;
+        if (decision == ACCEPT) {
+          recordScoringToken(key, boost);
+          if (tokensOnly) {
+            // Discovering the tokens needs no posting: go straight to the next key
+            rejectedKey = key;
+            continue;
+          }
+          acceptedKey = key;
+          acceptedFrequency = walkFrequencies.computeIfAbsent(key, k -> new long[1]);
+          collectPosting(rid, acceptedFrequency, scoreMap);
+        } else if (decision == NEXT_KEY)
+          rejectedKey = key;
+        else
+          skipTo = decision;
+      }
+    } finally {
+      // the walk usually stops on the prefix boundary rather than on exhaustion, so this is the common path, not the
+      // exceptional one: a compacted-series cursor left registered would keep a retired file alive until restart
+      cursor.close();
+    }
+
+    for (final Map.Entry<String, long[]> frequency : walkFrequencies.entrySet())
+      recordDocumentFrequency(frequency.getKey(), frequency.getValue()[0]);
+  }
+
+  private void collectPosting(final RID rid, final long[] frequency, final Map<RID, AtomicInteger> scoreMap) {
+    // Deletion markers carry a negative bucket id and must not inflate the document frequency.
+    if (rid.getBucketId() >= 0)
+      ++frequency[0];
+    scoreMap.computeIfAbsent(rid, k -> new AtomicInteger(0)).incrementAndGet();
+  }
+
+  /**
+   * Where a walk over the tokens of a field goes when {@code key} is not one of them, or null when it is. Two kinds of key share
+   * the key space of a field without being its tokens: on a multi-property index the field-qualified copies
+   * ({@code title:java}) sit among the unqualified tokens, and a suffix analyzer stores the reversed copy of every token behind
+   * a marker. The answer skips the whole block such a key starts.
+   */
+  private String skipForeignToken(final String key, final String fieldPrefix) {
+    final int tokenStart = fieldPrefix.length();
+    if (key.length() > tokenStart && key.charAt(tokenStart) == PartialMatchAnalyzer.REVERSED_TOKEN_MARKER)
+      return prefixSuccessor(key.substring(0, tokenStart + 1));
+    if (tokenStart == 0 && propertyNames != null && propertyNames.size() > 1) {
+      final int colon = key.indexOf(':');
+      if (colon > 0 && storedFieldFor(propertyNames, key.substring(0, colon)) != null)
+        return prefixSuccessor(key.substring(0, colon + 1));
+    }
+    return null;
+  }
+
+  /** The smallest key greater than {@code key}. */
+  private static String successor(final String key) {
+    return key + '\u0000';
+  }
+
+  /** The smallest key greater than every key that starts with {@code prefix}. */
+  private static String prefixSuccessor(final String prefix) {
+    final int last = prefix.length() - 1;
+    return prefix.substring(0, last) + (char) (prefix.charAt(last) + 1);
+  }
+
+  /**
+   * One unit of matching work: a posting read or a match combined. Checks {@link #guard} every 1024 of them, so a cancelled
+   * or timed-out statement stops inside the walk rather than once the whole search is over (issue #9894).
+   */
+  private void tick() {
+    guard.checkPeriodically(++guardTicks);
+  }
+
+  /**
+   * Builds the index search key by prefixing the field name when needed. Multi-property indexes store entries as
+   * {@code fieldName:token}; unqualified terms (see {@link #isUnqualified(String)}) target the unprefixed tokens. The
+   * prefix is the field name in the spelling the postings use (see {@link #fieldPrefix(String)}), which is the ONLY way
+   * a key may be built on the query side: every collector goes through here or through {@code fieldPrefix}, so the
+   * read path cannot derive a key the write path never stored (issue #7000).
+   */
+  private String buildSearchKey(final String field, final String text) {
+    return fieldPrefix(field) + text;
+  }
+
+  /**
+   * The {@code fieldName:} prefix a qualified clause has to match, or the empty string for an unqualified one. The name
+   * is resolved to the spelling {@link LSMTreeFullTextIndex#put} used, which for a property indexed with a modifier is
+   * the modifier-qualified one ({@code keywords by item}) rather than the base name a query can write ({@code keywords}),
+   * so a {@code BY ITEM} property is reachable by its declared name (issue #7000). A qualifier that names no indexed
+   * property is kept verbatim, and matches nothing, as before.
+   */
+  private String fieldPrefix(final String field) {
+    return isUnqualified(field) ? "" : storedField(field) + ":";
+  }
+
+  /**
+   * The spelling of a qualified field the postings use, or the qualifier itself when it names no indexed property. The
+   * one resolution shared by key building and analyzer normalization, so the two cannot disagree on which field a
+   * clause is about.
+   */
+  private String storedField(final String field) {
+    final String storedField = storedFieldFor(propertyNames, field);
+    return storedField != null ? storedField : field;
+  }
+
+  /**
+   * Answers the indexed property a query qualifier names, in the spelling the POSTINGS use, or {@code null} when the
+   * qualifier names no indexed property. Kept next to {@link #isUnqualified(List, String)} because it is the other half
+   * of the same rule, consulted by both full-text query paths: this executor and the direct {@code get()} lookup in
+   * {@link LSMTreeFullTextIndex#parseQueryTerms}.
+   * <p>
+   * The two spellings differ for a property indexed with a modifier: {@link LSMTreeFullTextIndex#put} prefixes tokens
+   * with the index's own property name ({@code obj.hd by item}) while a query can only write the base name
+   * ({@code obj.hd}) - the modified one carries spaces and would not survive the parser. Matching on the base name and
+   * answering with the stored one is what lets a field-qualified lookup reach those postings at all. The direct path
+   * had this rule and the executor did not, which is issue #7000's second defect.
+   */
+  static String storedFieldFor(final List<String> propertyNames, final String qualifier) {
+    if (propertyNames == null || qualifier == null)
+      return null;
+    for (final String property : propertyNames)
+      if (property.equals(qualifier) || Index.basePropertyName(property).equals(qualifier))
+        return property;
+    return null;
+  }
+
+  /**
+   * Normalizes a wildcard / fuzzy / regexp term the way the analyzer normalizes the tokens it stores, so both sides
+   * fold identically whatever the analyzer: lower-casing for the standard analyzer, nothing at all for a
+   * case-preserving one such as {@code WhitespaceAnalyzer}, where an unconditional {@code toLowerCase} turned
+   * {@code Fo*} into a prefix the stored {@code Foo} could never match (issue #7000). This is also what the Lucene
+   * QueryParser itself does for the prefix, wildcard and fuzzy forms; the regexp form it hands over untouched.
+   */
+  private String normalizeText(final String field, final String text) {
+    if (text == null || text.isEmpty())
+      return "";
+    // Normalized by the analyzer of the field the clause targets (its own when it has one), under the one field name the write
+    // path tokenizes every property under (LSMTreeFullTextIndex.tokenize), not under the query's qualifier: a field-aware
+    // analyzer folds by that name, and the stored tokens are what the pattern has to match.
+    final Analyzer fieldAnalyzer = index.getQueryAnalyzer(isUnqualified(field) ? null : storedField(field));
+    return fieldAnalyzer.normalize(LSMTreeFullTextIndex.ANALYZED_FIELD, text).utf8ToString();
+  }
+
+  /**
+   * Extracts the longest literal prefix of a wildcard pattern (everything before the first
+   * {@code *}, {@code ?}, or escaped char that introduces non-literal matching).
+   */
+  private static String extractLiteralPrefix(final String pattern) {
+    final StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < pattern.length(); i++) {
+      final char c = pattern.charAt(i);
+      if (c == '*' || c == '?')
+        break;
+      if (c == '\\' && i + 1 < pattern.length()) {
+        sb.append(pattern.charAt(i + 1));
+        i++;
+        continue;
+      }
+      sb.append(c);
+    }
+    return sb.toString();
+  }
+
+  /**
+   * Extracts the literal suffix of a wildcard pattern (everything after the last {@code *} or {@code ?}), or the empty string
+   * when the pattern carries an escape, which this simple reading does not resolve.
+   */
+  private static String extractLiteralSuffix(final String pattern) {
+    if (pattern.indexOf('\\') >= 0)
+      return "";
+    final int last = Math.max(pattern.lastIndexOf('*'), pattern.lastIndexOf('?'));
+    return pattern.substring(last + 1);
+  }
+
+  /**
+   * Converts a Lucene-style wildcard pattern (using {@code *} and {@code ?}) to a {@link Pattern}.
+   * Other regex metacharacters in the input are escaped so they match literally.
+   */
+  private static Pattern wildcardToRegex(final String wildcard) {
+    final StringBuilder sb = new StringBuilder(wildcard.length() + 8);
+    sb.append('^');
+    for (int i = 0; i < wildcard.length(); i++) {
+      final char c = wildcard.charAt(i);
+      if (c == '*') {
+        sb.append(".*");
+      } else if (c == '?') {
+        sb.append('.');
+      } else if (c == '\\' && i + 1 < wildcard.length()) {
+        sb.append(Pattern.quote(String.valueOf(wildcard.charAt(i + 1))));
+        i++;
+      } else {
+        sb.append(Pattern.quote(String.valueOf(c)));
+      }
+    }
+    sb.append('$');
+    return Pattern.compile(sb.toString());
+  }
+
+  /**
+   * Decides one distinct key of a term walk: {@link #ACCEPT} it, {@link #STOP} the walk, go on with the {@link #NEXT_KEY}, or
+   * answer the smallest key that may match next, strictly greater than {@code key}.
+   */
+  @FunctionalInterface
+  private interface TermDecider {
+    String decide(String key);
+  }
+}

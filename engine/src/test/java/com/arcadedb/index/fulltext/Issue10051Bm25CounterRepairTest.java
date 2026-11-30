@@ -31,7 +31,10 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -69,6 +72,43 @@ class Issue10051Bm25CounterRepairTest extends TestHelper {
 
   private void search() {
     database.query("sql", "SELECT FROM Doc WHERE SEARCH_INDEX('Doc[content]', 'alpha') = true").close();
+  }
+
+  @Test
+  void indexCreatedBeforeCrashIsAvailableAfterWalReplay() throws Exception {
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE Doc BUCKETS 3");
+      database.command("sql", "CREATE PROPERTY Doc.content STRING");
+    });
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final AtomicBoolean headerless = new AtomicBoolean();
+    ((DatabaseInternal) database).getPageManager().suspendFlushAndExecute(database, () -> {
+      try {
+        database.command("sql", "CREATE INDEX ON Doc (content) FULL_TEXT METADATA {\"similarity\": \"BM25\"}");
+        database.transaction(() -> {
+          for (int i = 0; i < DOCS; i++)
+            database.command("sql", "INSERT INTO Doc SET content = 'alpha beta gamma'");
+        });
+        final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName("Doc[content]");
+        headerless.set(index.getIndexesOnBuckets().length == 3 && Arrays.stream(index.getIndexesOnBuckets())
+            .allMatch(bucket -> new File(((DatabaseInternal) database).getFileManager().getFile(bucket.getFileId()).getFilePath()).length() == 0));
+        ((DatabaseInternal) database).kill();
+      } catch (final Throwable t) {
+        failure.set(t);
+      }
+    });
+    assertThat(failure.get()).isNull();
+    assertThat(headerless.get()).as("all three index files were empty at the crash").isTrue();
+    database.close();
+    database = factory.open();
+
+    assertThat(database.countType("Doc", false)).isEqualTo(DOCS);
+    final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName("Doc[content]");
+    assertThat(index.getIndexesOnBuckets()).hasSize(3);
+    try (ResultSet results = database.query("sql", "SELECT FROM Doc WHERE SEARCH_INDEX('Doc[content]', 'alpha') = true")) {
+      assertThat(results.stream().count()).isEqualTo(DOCS);
+    }
+    assertThat(metadata("Doc[content]").getTotalDocs()).isEqualTo(DOCS);
   }
 
   @Test

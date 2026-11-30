@@ -361,6 +361,20 @@ public enum GlobalConfiguration {
       0 = available cores (min 2); consider capping explicitly on very high core-count machines""",
       Integer.class, 0),
 
+  PAGE_PREFETCH_POOL_THREADS("arcadedb.pagePrefetchPoolThreads", SCOPE.JVM,
+      """
+      Maximum number of threads in the JVM-wide pool that reads ahead the pages a batched record hydration, an \
+      index range served in physical order or a multi-page record is about to read (PageManager.prefetch). Each \
+      task is one blocking page read, so the right size is the device's queue depth, not the core count. \
+      0 = twice the available cores (min 8). Read once, when the pool is first used""",
+      Integer.class, 0),
+
+  PAGE_PREFETCH_QUEUE_SIZE("arcadedb.pagePrefetchQueueSize", SCOPE.JVM,
+      """
+      Capacity of the page prefetch pool's task queue. A prefetch the full queue refuses is read by the \
+      submitting thread itself, as it would have been without the prefetch. 0 = 1024""",
+      Integer.class, 4096),
+
   FLUSH_ALL_PAGES_TIMEOUT("arcadedb.flushAllPagesTimeout", SCOPE.DATABASE,
       """
       Milliseconds of NO FLUSH PROGRESS after which waiting for all of a database's pages to reach the \
@@ -818,6 +832,15 @@ public enum GlobalConfiguration {
           Turn it off to key the caches on the exact query text""",
       Boolean.class, true),
 
+  QUERY_PROJECTION_PROPERTY_CACHE("arcadedb.queryProjectionPropertyCache", SCOPE.DATABASE,
+      """
+          Read the properties a projection needs of a record in one pass over the record header instead of one pass per \
+          property: the SQL projection step reads its rows through a per-row property cache when no expression of the \
+          projection can hand the row out, and an openCypher RETURN or WITH locates every n.property it reads of one bound \
+          record in one walk. The rows are the same either way; turn it off to run the per-property reads, for example to \
+          compare the two""",
+      Boolean.class, true),
+
   SQL_LET_SUBQUERY_CACHE_SIZE("arcadedb.sql.letSubqueryCacheSize", SCOPE.DATABASE,
       """
       Maximum number of distinct correlated bindings whose result a per-record LET subquery \
@@ -1245,6 +1268,22 @@ public enum GlobalConfiguration {
       Integer.class, 200),
 
   // INDEXES
+  FULL_TEXT_TOP_K("arcadedb.fullText.topK", SCOPE.DATABASE,
+      """
+      Whether a BM25 full-text search with a limit (SEARCH_INDEX ... ORDER BY $score DESC LIMIT k, db.index.fulltext.queryNodes \
+      with a limit) whose query is made of plain terms (OR, AND, boosts, field qualifiers) is answered by the top-k scorer: one \
+      read of each term's postings into primitive arrays, scored into a bounded heap, instead of materializing every match into \
+      maps and reading the postings twice. The answer is the same; set to false to force the general path.""",
+      Boolean.class, true),
+
+  FULL_TEXT_BLOCK_MAX("arcadedb.fullText.blockMax", SCOPE.DATABASE,
+      """
+      Whether the top-k scorer of a BM25 full-text search reads the block-max sidecar of an index that has one (the index format \
+      of new and rebuilt full-text indexes): postings in document order with per-block score bounds, so whole blocks that cannot \
+      reach the k-th best score are skipped. The answer is the same; set to false to read every posting instead. The sidecars \
+      are still written at compaction.""",
+      Boolean.class, true),
+
   INDEX_BUILD_CHUNK_SIZE_MB("arcadedb.index.buildChunkSizeMB", SCOPE.DATABASE,
       """
       Size in MB for transaction chunks during bulk index creation with WAL disabled. \
@@ -2187,6 +2226,23 @@ public enum GlobalConfiguration {
       memory). Default is 1000000""",
       Integer.class, 1_000_000),
 
+  SERVER_HTTP_QUERY_ELEVATED_MAX_RESULT_ROWS("arcadedb.server.httpQueryElevatedMaxResultRows", SCOPE.SERVER,
+      """
+      Higher ceiling on the rows of a single HTTP query/command response, available only to a caller trusted with the \
+      database's resources: the server administrator (root), or a user whose group grants `updateDatabaseSettings` on \
+      the database queried. For such a caller it replaces 'arcadedb.server.httpQueryMaxResultRows', so a request \
+      `limit` (or a LIMIT in the query) above the ordinary ceiling is honored up to this value; every other caller \
+      keeps the ordinary ceiling. It lets one trusted client read a large graph neighbourhood in one query (a \
+      traversal cannot be paged without re-running it per page) without raising the ceiling for every tenant. A \
+      caller that states no limit is unaffected: 'arcadedb.server.httpQueryDefaultLimit' stays bounded by the \
+      ordinary ceiling. The buffered `application/json` encoding holds the whole response on the heap, outside the \
+      'arcadedb.queryMaxHeapRAM' budget; prefer `Accept: application/x-ndjson` for large reads, which holds one row \
+      at a time. Set to a NEGATIVE value (-1 is the default) to follow 'arcadedb.server.httpQueryMaxResultRows', so \
+      nothing changes unless an operator sets it. Set to 0 for unlimited for the trusted callers. A positive value \
+      below the ordinary ceiling never lowers it, and when the ordinary ceiling is unlimited this setting has \
+      nothing to raise""",
+      Integer.class, -1),
+
   SERVER_HTTP_STREAMING_READ_TIMEOUT("arcadedb.server.httpStreamingReadTimeout", SCOPE.SERVER,
       """
       Budget in milliseconds granted to endpoints that consume the request body while working (today only \
@@ -2876,6 +2932,19 @@ public enum GlobalConfiguration {
       makes Ratis re-trigger the whole InstallSnapshot, each retry re-downloads the other databases on this node \
       too; the retry count is capped so this cannot loop indefinitely.""",
       Boolean.class, true),
+
+  HA_LOCAL_DATABASES("arcadedb.ha.localDatabases", SCOPE.SERVER,
+      """
+      Comma-separated names of databases this server serves node-locally, outside the Raft group (SPORK E26: warm \
+      sealed partitions held on a subset of the nodes); an entry ending in '*' is a name prefix. A listed database is \
+      opened READ_ONLY, is never wrapped for replication, refuses every write and schema change, cannot be created \
+      through the server, and is invisible to the HA layer: it is left out of the bootstrap election, the reconcile \
+      listing, snapshot installs, auto-acquire, stale-follower and stalled-replica resyncs and the applied-index \
+      bookkeeping, and the snapshot endpoint answers 404 for it. A 'restore database' of such a name is this node's \
+      alone and runs on any role, which is how a rewritten copy is admitted to each holder. A Raft entry naming it is \
+      applied as a no-op and logged SEVERE (only a leader configured differently can write one). Set it alike on every \
+      node. Read at startup; empty (the default) means every database is replicated.""",
+      String.class, ""),
 
   HA_SNAPSHOT_MAX_CONCURRENT("arcadedb.ha.snapshotMaxConcurrent", SCOPE.SERVER,
       "Maximum number of concurrent snapshot downloads served by the leader. Requests over this limit receive HTTP 503.",
