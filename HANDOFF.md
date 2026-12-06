@@ -38,7 +38,7 @@ On 2026-11-30, the vector parallel-search worktree was recovered: its implementa
 
 On 2026-11-30, the abandoned retrieval CPU-cost benchmark and its profiling report were recovered from `claude/read-bench-63f0a8` and integrated with the OrientDB report. The benchmark measures per-query CPU and allocations and the `cpucost` driver stage runs it; IVF mode is not supported by this version. The JDK 26 reactor build and all five `CpuCostBenchmarkTest` tests passed.
 
-On 2026-11-28, WAL recovery was corrected to reload indexes whose headers were absent during the initial schema load; the deterministic full-text crash regression passed. After merging the time-series census fix, the engine, network, integration and server unit lanes completed successfully: respectively 25,509, 658, 844 and 3,071 tests, with no failures or errors (32 skipped in total). The earlier interrupted run's directory-read errors did not recur, but their cause remains unconfirmed; see open work 58.
+On 2026-11-28, WAL recovery was corrected to reload indexes whose headers were absent during the initial schema load; the deterministic full-text crash regression passed. After merging the time-series census fix, the engine, network, integration and server unit lanes completed successfully: respectively 25,509, 658, 844 and 3,071 tests, with no failures or errors (32 skipped in total). The earlier interrupted run's directory-read errors did not recur, but their cause remains unconfirmed; see open work 59.
 
 On 2026-11-28, the engine time-series suite passed 1,380 tests after the source census was corrected to ignore hidden run directories.
 
@@ -136,7 +136,7 @@ lost in a crash) needs an engine investigation.
 What to pick up next, ranked. Links point to the numbered records under [Open work](#open-work). Take the top unclaimed item in the
 agents' lane unless you were given a task; record its number in the handoff intent. Composite issue claims require a
 real GitHub issue and cannot claim these local numbers. Items 29 to 31 are claimed by
-the retrieval-speed worktrees named on their lines. Re-rank when you finish: drop what you closed, add what you found,
+the retrieval-speed worktrees named in [their records](docs/engineering/open-work-details.md#work-29). Re-rank when you finish: drop what you closed, add what you found,
 move items between lanes when that changed.
 
 **For an agent**
@@ -329,7 +329,7 @@ local records; they are not GitHub issue numbers. Sizes and gates are in
 
 56. <a id="work-56"></a> [Engine unit-lane flakes under machine load (2026-11-14, load average 10 to 16)](docs/engineering/open-work-details.md#work-56)
 
-58. <a id="work-58-directory-read"></a> [Investigate directory-read failures (2026-11-28)](docs/engineering/open-work-details.md#work-58-directory-read)
+59. <a id="work-59"></a> [Investigate directory-read failures (2026-11-28)](docs/engineering/open-work-details.md#work-59)
 
 
 ### Waiting on the owner (gates)

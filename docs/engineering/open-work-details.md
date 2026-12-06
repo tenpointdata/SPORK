@@ -308,8 +308,8 @@ both pushed and green on their targeted lanes, neither merged yet. Design and gu
     hashes made the non-headless fork a Dock app ("ForkedBooter" in loginwindow's log, two forks quit in the same
     second), and AWT answers Quit with `System.exit(0)`. The root pom now runs surefire and failsafe with
     `-Djava.awt.headless=true`, and `HeadlessTestForkTest` fails if that goes.
-<a id="work-58-directory-read"></a>
-58. **Investigate directory-read failures (2026-11-28).** The post-merge
+<a id="work-59"></a>
+59. **Investigate directory-read failures (2026-11-28).** The post-merge
     `mvn -o -B -pl server -am test -DexcludedGroups=slow,benchmark,vector` run logged a cluster of openCypher test
     errors on `FileManager` directory `canRead()` around 20:03, then the `ej activity run` wrapper terminated with
     `sqlite3.OperationalError: database is locked` before the engine finished or server started. Three affected classes
