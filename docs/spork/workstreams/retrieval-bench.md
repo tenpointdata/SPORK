@@ -30,7 +30,7 @@ mode on every query.
 ```
 benchmarks/
   pom.xml                                   arcadedb-engine, arcadedb-server, JMH (GPLv2+CPE, already in ATTRIBUTIONS.md)
-  bin/retrieval-bench.sh                    driver: generate | embedded | http | explain | cpucost | jfr | all | full
+  bin/retrieval-bench.sh                    driver: generate | embedded | fixed | http | explain | cpucost | jfr | all | full
   bin/logging.properties                    quiet JUL for runs
   src/main/java/com/arcadedb/benchmarks/retrieval/
     ReconDomain                             constants and pure functions: pools, keys, cities, vocabulary, style centroids

@@ -105,8 +105,8 @@ local records; they are not GitHub issue numbers. Sizes and gates are in
 
 Owner goal: optimize retrieval speed. The CPU-cost A/B (upstream `4bc577f11` engine vs main `6748abd4d`, 5M
 Recon-shaped records, three interleaved rounds per leg) is in
-`.claude/worktrees/bench-main-combined/target/cpucost/comparison.md`. Its harness changes (the `cpucost` stage and the
-opt-in IVF variant) are uncommitted in the `bench-main-combined` and `read-bench-63f0a8` worktrees.
+`.claude/worktrees/bench-main-combined/target/cpucost/comparison.md`. Its `cpucost` stage is on main
+(`ecc34f9a040`); the opt-in IVF variant is still uncommitted in the `bench-main-combined` and `read-bench-63f0a8` worktrees.
 
 <a id="work-29"></a>
 29. **Ordered index scan with early LIMIT** (worktree `wf_e48018eb-d84-1`, in progress): the `structured` query
@@ -308,8 +308,8 @@ both pushed and green on their targeted lanes, neither merged yet. Design and gu
     hashes made the non-headless fork a Dock app ("ForkedBooter" in loginwindow's log, two forks quit in the same
     second), and AWT answers Quit with `System.exit(0)`. The root pom now runs surefire and failsafe with
     `-Djava.awt.headless=true`, and `HeadlessTestForkTest` fails if that goes.
-<a id="work-58-directory-read"></a>
-58. **Investigate directory-read failures (2026-11-28).** The post-merge
+<a id="work-59"></a>
+59. **Investigate directory-read failures (2026-11-28).** The post-merge
     `mvn -o -B -pl server -am test -DexcludedGroups=slow,benchmark,vector` run logged a cluster of openCypher test
     errors on `FileManager` directory `canRead()` around 20:03, then the `ej activity run` wrapper terminated with
     `sqlite3.OperationalError: database is locked` before the engine finished or server started. Three affected classes
